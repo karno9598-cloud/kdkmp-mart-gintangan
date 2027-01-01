@@ -1,7 +1,8 @@
 {
-  "name": "react-example",
+  "name": "kdkmp-mart",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Katalog dan marketplace publik ringan untuk KDKMP Digital (Direct Bridge & Google Sheets Gatekeeper v10.0).",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
