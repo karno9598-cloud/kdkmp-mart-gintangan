@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+:root {
+  --brand-primary: #1B5E20;
+  --brand-accent: #D4A017;
+  --surface-canvas: #F6F7F9;
+  --surface-card: #FFFFFF;
+  --ink-primary: #132232;
+  --ink-muted: #556171;
+  --hairline: #E2E5EB;
+}
+
+@layer base {
+  html {
+    font-family: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  }
+
+  button, a, input, select, textarea {
+    outline-color: var(--brand-primary);
+  }
+
+  button, a, select {
+    touch-action: manipulation;
+  }
+
+  /* Prevent iOS Safari & iPadOS from auto-zooming the viewport on focus when font-size < 16px */
+  @media (max-width: 767px) {
+    input:not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file']),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.pb-safe {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
