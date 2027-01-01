@@ -118,8 +118,8 @@ Penjelasan teknis lengkap tersedia di [`docs/INTEGRASI_TEKNIS.md`](./docs/INTEGR
 
 ## Tutorial Lengkap & Dokumentasi
 
-- **Panduan Pengguna Lengkap (Pembeli, User, Admin)**: [`docs/PANDUAN_PENGGUNAAN.md`](./docs/PANDUAN_PENGGUNAAN.md)
-- **Panduan Teknis & Integrasi (Bridge, GAS v10.0, URL Auto-Connect)**: [`docs/INTEGRASI_TEKNIS.md`](./docs/INTEGRASI_TEKNIS.md)
+- **Tatacara & Tutorial Lengkap Tiap Proses (Pembeli, Pengguna/User & Admin)**: [`docs/PANDUAN_PENGGUNAAN.md`](./docs/PANDUAN_PENGGUNAAN.md) — mencakup panduan langkah demi langkah mulai dari memilih barang, aturan ongkir subsidi/UMKM, ShareLoc & checkout `order_id`, fitur akun User (*favorit*, *profil*, *pesan lagi*), hingga pengelolaan Admin (*setup lokasi & tarif, Bridge/GAS, proses order, stok & share link warga*).
+- **Panduan Teknis & Integrasi (Bridge, GAS v10.0, URL Auto-Connect)**: [`docs/INTEGRASI_TEKNIS.md`](./docs/INTEGRASI_TEKNIS.md) — skema API lengkap, mekanisme fallback otomatis, kalkulasi Haversine gratis, dan pengamanan aplikasi.
 
 ---
 
