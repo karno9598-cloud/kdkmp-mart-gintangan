@@ -1,6 +1,6 @@
 # KDKMP Mart — Marketplace & Katalog Publik KDKMP Digital
 
-**KDKMP Mart** adalah aplikasi web & PWA (*Progressive Web App*) yang ringan, cepat, dan gratis untuk membantu Koperasi Desa Merah Putih (**KDKMP**) melayani pemesanan sembako bersubsidi, sembako umum, serta produk UMKM lokal secara mudah bagi masyarakat desa melalui Android, iOS, maupun Desktop Windows.
+**KDKMP Mart** adalah aplikasi web & PWA (*Progressive Web App*) yang ringan, cepat, dan gratis yang berfungsi sebagai **etalase & perantara pemesanan via WhatsApp** bagi masyarakat desa (Android, iOS, maupun Desktop Windows). Tidak ada pembayaran langsung di KDKMP Mart — seluruh transaksi, verifikasi, pembayaran, dan pembukuan sebenarnya tetap diproses melalui aplikasi internal **KDKMP Desa Gintangan**.
 
 ---
 
@@ -55,7 +55,7 @@
 
 ## Cara Kerja Sistem & Koneksi Ganda
 
-KDKMP Mart terhubung secara **read-catalog & write-order publik** ke aplikasi internal **KDKMP Digital** (`tenantId: "demo"`, tema `#1B5E20` / `#D4A017`) tanpa menyertakan `API_TOKEN` admin:
+KDKMP Mart terhubung secara **read-catalog & write-order publik** ke aplikasi internal **KDKMP Digital** (`tenantId: "kdkmp-digital"`, tema `#1B5E20` / `#D4A017`) tanpa menyertakan `API_TOKEN` admin:
 
 1. **Mode Direct Bridge** *(Server Internal KDKMP)*:
    - `GET /api/public/info` — mengambil nama koperasi, warna tema, alamat, dan profil publik toko.

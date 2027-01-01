@@ -26,7 +26,7 @@ Untuk mencegah lonjakan beban di pagi hari saat ratusan warga membuka aplikasi b
 Base URL bawaan diarahkan ke server internal KDKMP (tanpa trailing slash).
 
 ### A. Info Toko
-- **Endpoint**: `GET {bridgeBaseUrl}/api/public/info` *(menambahkan `?tenantId=...` bila `tenantId !== 'demo'`)*
+- **Endpoint**: `GET {bridgeBaseUrl}/api/public/info` *(menambahkan `?tenantId=kdkmp-digital` bila dikonfigurasi)*
 - **Field yang Disinkronkan Otomatis**:
   - `coopName` / `storeName` / `nama_toko` → Nama toko di header, hero, & pesan WA
   - `coopTagline` / `tagline` → Slogan toko
@@ -47,7 +47,7 @@ Base URL bawaan diarahkan ke server internal KDKMP (tanpa trailing slash).
 - **Body JSON**:
 ```json
 {
-  "tenantId": "demo",
+  "tenantId": "kdkmp-digital",
   "customerName": "Nama Pembeli",
   "customerPhone": "6281234567890",
   "customerAddress": "Alamat / Patokan Rumah atau Ambil di Toko",
@@ -88,7 +88,7 @@ Menggunakan 1 Spreadsheet terpadu untuk aplikasi Internal dan KDKMP Mart **tanpa
 {
   "action": "createOrder",
   "targetTab": "Order_Marketplace",
-  "tenantId": "demo",
+  "tenantId": "kdkmp-digital",
   "customerName": "Nama Pembeli",
   "customerPhone": "6281234567890",
   "customerAddress": "Alamat Pengiriman",
@@ -115,7 +115,7 @@ Menggunakan 1 Spreadsheet terpadu untuk aplikasi Internal dan KDKMP Mart **tanpa
 Aplikasi dapat dibuka dari aplikasi Internal KDKMP atau tautan undangan menggunakan parameter query:
 
 ```text
-https://<domain-mart>/?bridge=https://...&tenant=demo&gas=https://script.google.com/macros/s/.../exec
+https://<domain-mart>/?bridge=https://...&tenant=kdkmp-digital&gas=https://script.google.com/macros/s/.../exec
 ```
 
 Parameter opsional lain yang didukung:

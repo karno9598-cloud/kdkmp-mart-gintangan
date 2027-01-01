@@ -2,6 +2,8 @@
 
 Dokumen ini menjelaskan langkah demi langkah cara menjalankan **setiap proses** di aplikasi **KDKMP Mart** dari tiga sisi pengguna: **Pembeli (Warga)**, **Pengguna / User (Anggota)**, dan **Admin Koperasi**.
 
+> **Penting — Peran KDKMP Mart**: KDKMP Mart berfungsi murni sebagai **etalase dan perantara pemesanan ke WhatsApp**. Seluruh transaksi sebenarnya (konfirmasi akhir, pembayaran, pencatatan keuangan, dan pemotongan stok resmi) tetap diproses melalui aplikasi **KDKMP Desa Gintangan**.
+
 ---
 
 ## Ringkasan Alur Proses per Peran
@@ -116,7 +118,7 @@ Peran **Admin** memiliki kendali penuh atas lokasi gerai, tarif ongkir, pesanan 
 ### Proses 3.2: Mengatur Profil Toko, Lokasi GPS & Tarif Ongkir (`/setup`)
 1. Buka **Panel Admin** → tab **Toko** → ketuk **Atur Lokasi, Ongkir & Profil Toko** (atau ketuk menu **Pengaturan Toko** di footer saat mode Admin aktif).
 2. **Profil & Identitas Toko**:
-   - Isi `Tenant ID` (misal: `demo`), **Nama Toko**, **Tagline**, dan **Alamat Gerai Koperasi**.
+   - Isi `Tenant ID` (misal: `kdkmp-digital`), **Nama Toko**, **Tagline**, dan **Alamat Gerai Koperasi**.
    - Isi **No. WhatsApp Admin** (awalan `628...` atau `08...` otomatis dinormalisasi ke `628...`) agar tombol WhatsApp pembeli mengarah ke nomor admin yang benar.
    - Atur **URL Logo Toko** (opsional), **Warna Utama** (contoh `#1B5E20`), dan **Warna Aksen** (contoh `#D4A017`).
 3. **Titik Toko & Tarif Ongkir Sesuai Jarak**:

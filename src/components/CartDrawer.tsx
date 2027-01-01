@@ -576,7 +576,7 @@ export function CartDrawer({
                   </span>
                 </div>
                 <div className="flex items-center justify-between border-t border-[#E1E7DF] pt-2">
-                  <span className="text-sm font-semibold text-[#132232]">Total Bayar</span>
+                  <span className="text-sm font-semibold text-[#132232]">Perkiraan Total</span>
                   <span
                     className="font-display text-lg font-bold tabular-nums"
                     style={{color: config.themeColor}}

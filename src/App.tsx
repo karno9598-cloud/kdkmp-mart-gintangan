@@ -796,8 +796,9 @@ export default function App() {
               </h1>
 
               <p className="mt-2.5 max-w-[48ch] text-sm leading-relaxed text-[#475466] sm:text-[15px]">
-                Langsung pilih barang &amp; pesan lewat WhatsApp — tidak perlu daftar akun. Lokasi
-                rumah terkirim otomatis agar kurir gampang antar.
+                Etalase perantara untuk pesan lewat WhatsApp — tidak perlu daftar akun. Transaksi
+                dan pembayaran sebenarnya tetap diproses melalui aplikasi{' '}
+                <strong>KDKMP Desa Gintangan</strong>.
               </p>
 
               <div className="mt-5 flex flex-wrap items-center gap-3">
@@ -1316,11 +1317,12 @@ export default function App() {
                 className="font-display text-sm font-bold tabular-nums"
                 style={{color: config.themeColor}}
               >
-                03. Kirim lewat WhatsApp
+                03. Teruskan lewat WhatsApp
               </p>
               <p className="mt-1.5 text-sm leading-relaxed text-[#475466]">
-                Pesanan beserta peta lokasi rumah langsung terkirim ke WhatsApp toko untuk segera
-                disiapkan.
+                Ringkasan pesanan &amp; peta rumah diteruskan ke WhatsApp admin. Verifikasi stok,
+                pembayaran, dan transaksi sebenarnya diproses melalui aplikasi{' '}
+                <strong>KDKMP Desa Gintangan</strong>.
               </p>
             </div>
           </div>

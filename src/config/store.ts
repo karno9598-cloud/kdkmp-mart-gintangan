@@ -116,12 +116,12 @@ export const DEFAULT_BRIDGE_BASE_URL =
   'https://ais-dev-uvjb7dg5win7v5iq7xywls-505587705430.asia-east1.run.app';
 
 export const DEFAULT_GAS_WEBAPP_URL =
-  'https://script.google.com/macros/s/AKfycbyhMep5BrA86izrJoGqaqkabpIBPwuj3yunzqqCbNgvExZ24wnCEXrrCX9S_2LpZwuIcQ/exec';
+  'https://script.google.com/macros/s/AKfycbybhbKWeol7lrsrqJ9khQ6hkyYz2cpJX8yd6vKFxP7EwzPDlwNGFKlR-zAdrdGgR2KuAg/exec';
 
 export const DEFAULT_STORE_CONFIG: StoreConfig = {
-  tenantId: 'demo',
+  tenantId: 'kdkmp-digital',
   storeName: 'KDKMP Digital',
-  tagline: 'Sembako bersubsidi, non-subsidi & produk UMKM lokal — pesan mudah terhubung ke KDKMP Digital.',
+  tagline: 'Sistem Operasional Terpadu Koperasi',
   coopAddress: 'Koperasi Desa Merah Putih Digital',
   whatsappAdmin: '',
   logoUrl: DEFAULT_LOGOPATH,
@@ -471,12 +471,14 @@ export function loadStoreConfig(): StoreConfig {
     const raw = localStorage.getItem(STORE_CONFIG_STORAGE_KEY);
     if (!raw) return DEFAULT_STORE_CONFIG;
     const parsed = JSON.parse(raw) as Partial<StoreConfig>;
-    // Upgrade unmodified legacy default demo profile to the connected KDKMP Digital profile
+    // Upgrade unmodified legacy default demo profile to the live KDKMP Digital (kdkmp-digital) profile
+    const isLegacyGasDefault =
+      typeof parsed.catalogApiUrl === 'string' &&
+      parsed.catalogApiUrl.includes('AKfycbyhMep5BrA86izrJoGqaqkabpIBPwuj3yunzqqCbNgvExZ24wnCEXrrCX9S_2LpZwuIcQ');
     if (
-      !parsed.catalogApiUrl &&
-      !parsed.bridgeBaseUrl &&
-      !parsed.staticCatalogJsonUrl &&
-      (parsed.tenantId === 'demo-kdkmp' || !parsed.tenantId)
+      (!parsed.catalogApiUrl && !parsed.bridgeBaseUrl && !parsed.staticCatalogJsonUrl &&
+        (parsed.tenantId === 'demo-kdkmp' || !parsed.tenantId)) ||
+      (parsed.tenantId === 'demo' && isLegacyGasDefault)
     ) {
       return DEFAULT_STORE_CONFIG;
     }

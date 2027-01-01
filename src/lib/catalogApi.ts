@@ -34,10 +34,27 @@ function buildBridgeUrl(
 ): string {
   const cleanBase = bridgeBaseUrl.replace(/\/+$/, '');
   const url = new URL(`${cleanBase}${path}`);
-  if (tenantId && tenantId !== 'demo') {
+  if (tenantId) {
     url.searchParams.set('tenantId', tenantId);
   }
   return url.toString();
+}
+
+function inferIllustrationKey(
+  nama: string,
+  kategori: string,
+  sku: string
+): NonNullable<Product['illustrationKey']> {
+  const hay = `${nama} ${kategori} ${sku}`.toLowerCase();
+  if (hay.includes('lpg') || hay.includes('elpiji') || hay.includes('melon')) return 'lpg';
+  if (hay.includes('minyakita')) return 'minyakita';
+  if (hay.includes('sphp')) return 'sphp';
+  if (hay.includes('pupuk') || hay.includes('urea') || hay.includes('npk') || hay.includes('petroganik')) {
+    return 'pupuk';
+  }
+  if (hay.includes('telur')) return 'telur';
+  if (hay.includes('teh')) return 'teh';
+  return 'default';
 }
 
 function normalizeProduct(raw: unknown, index: number): Product | null {
@@ -143,7 +160,7 @@ function normalizeProduct(raw: unknown, index: number): Product | null {
     stok_tersedia: Number.isFinite(stokNum) && stokNum >= 0 ? Math.floor(stokNum) : 0,
     deskripsi_singkat: deskripsi,
     foto_url: fotoUrl,
-    illustrationKey: 'default',
+    illustrationKey: fotoUrl ? 'default' : inferIllustrationKey(nama, kategori, sku),
     aktif: true,
   };
 }

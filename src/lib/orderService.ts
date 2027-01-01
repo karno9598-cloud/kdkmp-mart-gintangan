@@ -482,13 +482,13 @@ export function getPaymentMethodLabel(method?: PaymentMethod): string {
 export function buildWhatsappMessage(config: StoreConfig, order: MarketplaceOrderPayload): string {
   const methodLabel = order.metode === 'ANTAR' ? 'Antar ke Alamat' : 'Ambil di Toko';
   const lines: string[] = [
-    `Halo ${config.storeName}, saya ingin memesan:`,
+    `Halo ${config.storeName}, saya ingin mengajukan pesanan lewat WhatsApp:`,
     '',
-    `No. Pesanan: ${order.order_id}`,
+    `No. Referensi: ${order.order_id}`,
     `Nama: ${order.nama_pembeli}`,
     `No. WA: ${order.no_wa || '-'}`,
     `Metode: ${methodLabel}`,
-    `Pembayaran: ${getPaymentMethodLabel(order.metode_bayar)}`,
+    `Rencana Bayar: ${getPaymentMethodLabel(order.metode_bayar)}`,
   ];
 
   if (order.alamat_catatan) {
@@ -542,8 +542,11 @@ export function buildWhatsappMessage(config: StoreConfig, order: MarketplaceOrde
     lines.push('Ongkir: Gratis (ambil di toko)');
   }
 
-  lines.push(`Total Bayar: ${formatRupiah(order.total_harga)}`);
-  lines.push('', 'Mohon konfirmasi stok & pengiriman. Terima kasih.');
+  lines.push(`Perkiraan Total: ${formatRupiah(order.total_harga)}`);
+  lines.push(
+    '',
+    'Diteruskan melalui KDKMP Mart (perantara pemesanan). Mohon verifikasi stok dan proses transaksi sebenarnya melalui aplikasi KDKMP Desa Gintangan. Terima kasih.'
+  );
 
   return lines.join('\n');
 }
