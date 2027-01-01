@@ -1,1501 +1,1492 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
-  ArrowRight,
-  ArrowUpDown,
+  AlertTriangle,
+  Clock,
   Heart,
-  MapPin,
-  Minus,
-  Plus,
+  Image as ImageIcon,
+  Lock,
   RefreshCw,
-  Search,
+  Settings,
   ShieldCheck,
-  ShoppingBag,
-  User,
-  X,
+  ShoppingCart,
+  Store,
+  UserCheck,
+  Users,
 } from 'lucide-react';
-import {
-  DEMO_PRODUCTS,
-  extractShareConfigFromLocation,
-  formatRupiah,
-  getProductTypeLabel,
-  loadStoreConfig,
-  resetStoreConfig,
-  saveStoreConfig,
-  type CartItem,
-  type CatalogSource,
-  type MarketplaceOrderPayload,
-  type Product,
-  type ProductType,
-  type ShareLocation,
-  type StoreConfig,
-} from './config/store';
-import {fetchPublicCatalog} from './lib/catalogApi';
-import {flushPendingOrderOutbox} from './lib/orderService';
-import {
-  appendOrderRecord,
-  clearProductOverrides,
-  markOrderSynced,
-  mergeCatalogWithOverrides,
-  readMembers,
-  readOrderRecords,
-  readProductOverrides,
-  readRoleSession,
-  updateMemberProfile,
-  updateOrderRecordStatus,
-  writeOrderRecords,
-  writeProductOverrides,
-  writeRoleSession,
-  type MemberAccount,
-  type OrderStatus,
-  type ProductOverrides,
-  type RoleSession,
-  type StoredOrderRecord,
-} from './lib/roleStore';
-import {
-  clearCatalogCache,
-  getRemainingCooldownSeconds,
-  readCart,
-  REFRESH_COOLDOWN_SECONDS,
-  writeCart,
-  writeLastManualRefresh,
-} from './lib/storage';
-import {AccountModal, type AccountTab} from './components/AccountModal';
-import {AdminPanelDrawer} from './components/AdminPanelDrawer';
-import {CartDrawer} from './components/CartDrawer';
-import {ProductDetailDrawer} from './components/ProductDetailDrawer';
-import {ProductMedia} from './components/ProductMedia';
+import {AccessModal} from './components/AccessModal';
+import {AdminUsersModal} from './components/AdminUsersModal';
+import {CartDrawer, type CheckoutFormPayload} from './components/CartDrawer';
+import {CatalogSection} from './components/CatalogSection';
+import {MartSettingsModal} from './components/MartSettingsModal';
+import {OrderHistoryDrawer} from './components/OrderHistoryDrawer';
+import {OrderSummaryModal} from './components/OrderSummaryModal';
+import {ProductDetailModal} from './components/ProductDetailModal';
+import {ProductImageManagerModal} from './components/ProductImageManagerModal';
 import {OfflineIndicator, PWAInstallButton} from './components/PWAInstallButton';
-import {SetupModal} from './components/SetupModal';
 import {StoreLogo} from './components/StoreLogo';
-import {UserPanelDrawer} from './components/UserPanelDrawer';
+import {
+  FALLBACK_POLL_MS,
+  SSE_DEBOUNCE_MS,
+  applyAutoConnectQueryParams,
+  isSafeHttpUrl,
+  resetMartSettings,
+  saveMartSettings,
+  type MartSettings,
+} from './config/martConfig';
+import {
+  clearUserProfile,
+  lockAdminSession,
+  persistRolePreference,
+  readFavorites,
+  readInitialRole,
+  readProductImageOverrides,
+  readUiPrefs,
+  readUserProfile,
+  readUsersDirectory,
+  removeUserFromDirectory,
+  saveUserProfile,
+  updateUserSyncState,
+  upsertUserInDirectory,
+  writeFavorites,
+  writeProductImageOverrides,
+  writeUiPrefs,
+  type AccessRole,
+  type RegisteredUserRecord,
+  type UserProfile,
+} from './lib/accessStore';
+import {syncUserToCentralDb} from './lib/userSync';
+import {
+  buildWhatsappLink,
+  buildWhatsappOrderMessage,
+  fetchCatalogLive,
+  fetchCoopInfo,
+  prependOrderHistory,
+  readBuyerDraft,
+  readCachedCatalog,
+  readCachedCoopInfo,
+  readOrderHistory,
+  readStoredCart,
+  saveImageOverridesToCentralDb,
+  submitOrderToBridge,
+  writeBuyerDraft,
+  writeStoredCart,
+  type BuyerDraft,
+  type CartEntry,
+  type CoopPublicInfo,
+  type MartProduct,
+  type OrderRecord,
+} from './lib/bridgeApi';
+import {HERO_BANNER_IMAGE} from './lib/defaultImages';
+import {formatRelativeTime, formatRp, generateTempOrderRef} from './lib/format';
 
-const ALL_CATEGORY = 'Semua';
-const HERO_IMAGE_URL = '/src/assets/images/hero_kdkmp_market_1798783139990.jpg';
+type LiveSyncState = 'live' | 'updating' | 'saved';
 
-type SortOption = 'default' | 'price_asc' | 'price_desc' | 'name_asc';
-
-function formatRelativeTime(timestamp: number): string {
-  const diffMin = Math.floor((Date.now() - timestamp) / 60000);
-  if (diffMin < 1) return 'baru saja';
-  if (diffMin < 60) return `${diffMin} mnt lalu`;
-  const diffHr = Math.floor(diffMin / 60);
-  return `${diffHr} jam lalu`;
-}
-
-function getSourceLabel(source: CatalogSource, isStale?: boolean): string {
-  if (source === 'demo') return 'Contoh barang';
-  if (source === 'bridge') return 'Katalog Live (Internal)';
-  if (source === 'static') return 'Daftar harga terbaru';
-  if (source === 'cache') return isStale ? 'Tersimpan di HP (memuat ulang...)' : 'Tersimpan di HP';
-  return 'Katalog Live (Sheets)';
-}
+const BACKOFF_STEPS_MS = [3_000, 6_000, 12_000, 30_000];
 
 export default function App() {
-  const autoConnectedNameRef = useRef<string>('');
-  const [config, setConfig] = useState<StoreConfig>(() => {
-    const shared = extractShareConfigFromLocation();
-    if (shared) {
-      const saved = saveStoreConfig(shared.config);
-      clearCatalogCache(saved.tenantId);
-      autoConnectedNameRef.current = saved.storeName;
-      if (typeof window !== 'undefined') {
-        window.history.replaceState(null, '', shared.cleanedUrl);
-      }
-      return saved;
+  const [settings, setSettings] = useState<MartSettings>(
+    () => applyAutoConnectQueryParams().settings
+  );
+  const [coopInfo, setCoopInfo] = useState<CoopPublicInfo>(() => readCachedCoopInfo());
+
+  // Fill WA number & cooperative coordinates from public server info if not locally overridden
+  const effectiveSettings = useMemo<MartSettings>(() => {
+    const mergedWa = settings.adminWaNumber || coopInfo.adminWaNumber || '';
+    const mergedLat = settings.delivery.coopLat ?? coopInfo.coopLat ?? null;
+    const mergedLng = settings.delivery.coopLng ?? coopInfo.coopLng ?? null;
+    if (
+      mergedWa === settings.adminWaNumber &&
+      mergedLat === settings.delivery.coopLat &&
+      mergedLng === settings.delivery.coopLng
+    ) {
+      return settings;
     }
-    return loadStoreConfig();
-  });
-  const [rawProducts, setRawProducts] = useState<Product[]>([]);
-  const [catalogSource, setCatalogSource] = useState<CatalogSource>('demo');
-  const [lastFetchedAt, setLastFetchedAt] = useState<number>(Date.now());
-  const [catalogNotice, setCatalogNotice] = useState<string>('');
-  const [isStale, setIsStale] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [cooldownLeft, setCooldownLeft] = useState<number>(() =>
-    getRemainingCooldownSeconds(loadStoreConfig().tenantId)
+    return {
+      ...settings,
+      adminWaNumber: mergedWa,
+      delivery: {
+        ...settings.delivery,
+        coopLat: mergedLat,
+        coopLng: mergedLng,
+      },
+    };
+  }, [settings, coopInfo.adminWaNumber, coopInfo.coopLat, coopInfo.coopLng]);
+
+  // Role & access state (Pembeli / User / Admin)
+  const [role, setRole] = useState<AccessRole>(() => readInitialRole());
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(() => readUserProfile());
+  const [usersDirectory, setUsersDirectory] = useState<RegisteredUserRecord[]>(() =>
+    readUsersDirectory()
+  );
+  const [favorites, setFavorites] = useState<string[]>(() => readFavorites());
+  const [imageOverrides, setImageOverrides] = useState<Record<string, string>>(() =>
+    readProductImageOverrides()
   );
 
-  // Role state (Pembeli = default guest, User = member, Admin = store owner)
-  const [roleSession, setRoleSession] = useState<RoleSession>(() =>
-    readRoleSession(loadStoreConfig().tenantId)
+  const initialCache = useMemo(() => readCachedCatalog(), []);
+  const [products, setProducts] = useState<MartProduct[]>(() => initialCache?.items ?? []);
+  const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(
+    () => initialCache?.fetchedAt ?? null
   );
-  const [members, setMembers] = useState<MemberAccount[]>(() =>
-    readMembers(loadStoreConfig().tenantId)
+  const [catalogWarning, setCatalogWarning] = useState<string | null>(null);
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState<boolean>(
+    () => (initialCache?.items.length ?? 0) === 0
   );
-  const [orders, setOrders] = useState<StoredOrderRecord[]>(() =>
-    readOrderRecords(loadStoreConfig().tenantId)
-  );
-  const [overrides, setOverrides] = useState<ProductOverrides>(() =>
-    readProductOverrides(loadStoreConfig().tenantId)
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [sseConnected, setSseConnected] = useState<boolean>(false);
+  const [dataSource, setDataSource] = useState<'bridge' | 'gas' | 'cache' | 'empty'>(
+    initialCache?.items.length ? 'cache' : 'empty'
   );
 
-  const [accountModalOpen, setAccountModalOpen] = useState(false);
-  const [accountInitialTab, setAccountInitialTab] = useState<AccountTab>('user');
-  const [accountReason, setAccountReason] = useState('');
-  const [pendingAdminTarget, setPendingAdminTarget] = useState<'panel' | 'setup'>('panel');
-  const [userPanelOpen, setUserPanelOpen] = useState(false);
-  const [adminPanelOpen, setAdminPanelOpen] = useState(false);
+  const initialUiPrefs = useMemo(() => readUiPrefs(), []);
+  const [activeCategory, setActiveCategory] = useState(() => initialUiPrefs.activeCategory);
+  const [onlyReady, setOnlyReady] = useState(() => initialUiPrefs.onlyReady);
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedType, setSelectedType] = useState<'ALL' | ProductType>('ALL');
-  const [selectedCategory, setSelectedCategory] = useState<string>(ALL_CATEGORY);
-  const [sortBy, setSortBy] = useState<SortOption>('default');
-  const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [cart, setCart] = useState<CartEntry[]>(() => readStoredCart());
+  const [stockAlerts, setStockAlerts] = useState<string[]>([]);
+  const [draft, setDraft] = useState<BuyerDraft>(() => readBuyerDraft());
+  const [orders, setOrders] = useState<OrderRecord[]>(() => readOrderHistory());
+
   const [cartOpen, setCartOpen] = useState(false);
-  const [setupOpen, setSetupOpen] = useState(false);
-  const [cart, setCart] = useState<CartItem[]>(() => readCart(loadStoreConfig().tenantId));
-  const [toast, setToast] = useState<string>('');
-  const [heroImgError, setHeroImgError] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [accessOpen, setAccessOpen] = useState(false);
+  const [accessInitialTab, setAccessInitialTab] = useState<AccessRole | undefined>(undefined);
+  const [accessNotice, setAccessNotice] = useState<string | null>(null);
+  const [imageManagerOpen, setImageManagerOpen] = useState(false);
+  const [imageManagerProductId, setImageManagerProductId] = useState<string | null>(null);
+  const [usersModalOpen, setUsersModalOpen] = useState(false);
+  const [detailProduct, setDetailProduct] = useState<MartProduct | null>(null);
+  const [activeOrder, setActiveOrder] = useState<OrderRecord | null>(null);
 
-  const logoTapRef = useRef<{count: number; resetTimer: number | null}>({
-    count: 0,
-    resetTimer: null,
-  });
+  const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isRetryingOrder, setIsRetryingOrder] = useState(false);
+  const [retryMessage, setRetryMessage] = useState<string | null>(null);
+  const [lastSubmittedItems, setLastSubmittedItems] = useState<CartEntry[] | null>(null);
 
-  // Effective product list combining live/static/demo feed with local Admin overrides
-  const products = useMemo(
-    () => mergeCatalogWithOverrides(rawProducts, overrides),
-    [rawProducts, overrides]
-  );
+  const sseConnectedRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+  const debounceTimerRef = useRef<number | null>(null);
+  const submitLockRef = useRef(false);
 
-  const hasOverrides =
-    Object.keys(overrides.patched).length > 0 ||
-    overrides.added.length > 0 ||
-    overrides.deletedIds.length > 0;
+  const isAdmin = role === 'admin';
 
-  const activeMember = useMemo(() => {
-    if (roleSession.role !== 'user' || !roleSession.memberId) return null;
-    return members.find((m) => m.id === roleSession.memberId) ?? null;
-  }, [roleSession, members]);
-
-  // Sync dynamic white-label CSS variables & document metadata
+  // Sync theme variables, document title, and theme-color meta tag
   useEffect(() => {
-    document.documentElement.style.setProperty('--brand-primary', config.themeColor);
-    document.documentElement.style.setProperty('--brand-accent', config.accentColor);
-    document.title = config.storeName;
+    const root = document.documentElement;
+    root.style.setProperty('--brand-primary', coopInfo.themeColor);
+    root.style.setProperty('--brand-accent', coopInfo.accentColor);
+    document.title = `${coopInfo.coopName} — Etalase Stok Tersedia & Pesan WA`;
+
     const themeMeta = document.querySelector('meta[name="theme-color"]');
-    if (themeMeta) themeMeta.setAttribute('content', config.themeColor);
-  }, [config.themeColor, config.accentColor, config.storeName]);
+    if (themeMeta) {
+      themeMeta.setAttribute('content', coopInfo.themeColor);
+    }
+  }, [coopInfo.themeColor, coopInfo.accentColor, coopInfo.coopName]);
 
-  const requireAdminFor = useCallback(
-    (target: 'panel' | 'setup', reason = '') => {
-      if (roleSession.role === 'admin') {
-        if (target === 'setup') setSetupOpen(true);
-        else setAdminPanelOpen(true);
-        return;
-      }
-      setPendingAdminTarget(target);
-      setAccountInitialTab('admin');
-      setAccountReason(
-        reason ||
-          (target === 'setup'
-            ? 'Masuk sebagai Admin untuk mengatur lokasi marketplace, ongkir, dan profil toko.'
-            : 'Masuk sebagai Admin untuk mengelola pesanan, harga barang, dan toko.')
-      );
-      setAccountModalOpen(true);
-    },
-    [roleSession.role]
-  );
-
-  // Support /setup, #setup, /admin, #admin — always gated by Admin role
+  // Persist cart, buyer draft, favorites & image overrides
   useEffect(() => {
-    const checkRoute = () => {
-      if (window.location.pathname === '/setup' || window.location.hash === '#setup') {
-        requireAdminFor('setup');
-      } else if (window.location.pathname === '/admin' || window.location.hash === '#admin') {
-        requireAdminFor('panel');
-      }
+    writeStoredCart(cart);
+  }, [cart]);
+
+  useEffect(() => {
+    writeBuyerDraft(draft);
+  }, [draft]);
+
+  useEffect(() => {
+    writeFavorites(favorites);
+  }, [favorites]);
+
+  useEffect(() => {
+    writeProductImageOverrides(imageOverrides);
+  }, [imageOverrides]);
+
+  useEffect(() => {
+    writeUiPrefs({activeCategory, onlyReady});
+  }, [activeCategory, onlyReady]);
+
+  // Extra safeguard: flush latest cart, draft, and favorites when mobile browser backgrounds/closes tab
+  const latestStateRef = useRef({cart, draft, favorites, activeCategory, onlyReady});
+  useEffect(() => {
+    latestStateRef.current = {cart, draft, favorites, activeCategory, onlyReady};
+  }, [cart, draft, favorites, activeCategory, onlyReady]);
+
+  useEffect(() => {
+    const flushNow = () => {
+      const snap = latestStateRef.current;
+      writeStoredCart(snap.cart);
+      writeBuyerDraft(snap.draft);
+      writeFavorites(snap.favorites);
+      writeUiPrefs({activeCategory: snap.activeCategory, onlyReady: snap.onlyReady});
     };
-    checkRoute();
-    window.addEventListener('hashchange', checkRoute);
-    window.addEventListener('popstate', checkRoute);
+    window.addEventListener('pagehide', flushNow);
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
-      window.removeEventListener('hashchange', checkRoute);
-      window.removeEventListener('popstate', checkRoute);
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', onVis);
     };
-  }, [requireAdminFor]);
+  }, []);
 
-  // Load isolated per-tenant data whenever tenantId changes
-  useEffect(() => {
-    setCart(readCart(config.tenantId));
-    setCooldownLeft(getRemainingCooldownSeconds(config.tenantId));
-    setRoleSession(readRoleSession(config.tenantId));
-    setMembers(readMembers(config.tenantId));
-    setOrders(readOrderRecords(config.tenantId));
-    setOverrides(readProductOverrides(config.tenantId));
-  }, [config.tenantId]);
-
-  useEffect(() => {
-    writeCart(config.tenantId, cart);
-  }, [config.tenantId, cart]);
-
-  useEffect(() => {
-    writeRoleSession(config.tenantId, roleSession);
-  }, [config.tenantId, roleSession]);
-
-  useEffect(() => {
-    if (cooldownLeft <= 0) return;
-    const timer = window.setInterval(() => {
-      setCooldownLeft(getRemainingCooldownSeconds(config.tenantId));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [cooldownLeft, config.tenantId]);
-
-  const applyRemoteStorePatch = useCallback(
-    (activeConfig: StoreConfig, patch?: Partial<StoreConfig>) => {
-      if (!patch) return;
-      const candidate = saveStoreConfig({...activeConfig, ...patch});
-      if (JSON.stringify(candidate) !== JSON.stringify(activeConfig)) {
-        setConfig(candidate);
-      }
-    },
-    []
-  );
-
-  const loadCatalog = useCallback(
-    async (activeConfig: StoreConfig, forceRefresh = false) => {
-      if (forceRefresh) setRefreshing(true);
-      else setLoading(true);
-
-      const result = await fetchPublicCatalog(activeConfig, {
-        forceRefresh,
-        onBackgroundUpdate: (fresh) => {
-          setRawProducts(fresh.products);
-          setCatalogSource(fresh.source);
-          setLastFetchedAt(fresh.fetchedAt);
-          setIsStale(Boolean(fresh.isStale));
-          setCatalogNotice(fresh.notice || '');
-          applyRemoteStorePatch(activeConfig, fresh.remoteStorePatch);
-        },
-      });
-      setRawProducts(result.products);
-      setCatalogSource(result.source);
-      setLastFetchedAt(result.fetchedAt);
-      setIsStale(Boolean(result.isStale));
-      setCatalogNotice(result.notice || '');
-      applyRemoteStorePatch(activeConfig, result.remoteStorePatch);
-
-      setLoading(false);
-      setRefreshing(false);
-    },
-    [applyRemoteStorePatch]
-  );
-
-  useEffect(() => {
-    void loadCatalog(config, false);
-  }, [config, loadCatalog]);
-
-  // Automatically flush any queued village orders that couldn't sync while signal was weak/offline
-  useEffect(() => {
-    const syncOutbox = () => {
-      void flushPendingOrderOutbox(config).then((syncedIds) => {
-        if (syncedIds.length > 0) {
-          setOrders(markOrderSynced(config.tenantId, syncedIds));
-        }
-      });
-    };
-    syncOutbox();
-    window.addEventListener('online', syncOutbox);
-    return () => window.removeEventListener('online', syncOutbox);
-  }, [config]);
-
-  // Keep cart stock bounds synced with effective products list (including Admin edits)
+  // Reconcile cart stock & prices whenever catalog updates live
   useEffect(() => {
     if (products.length === 0) return;
+    const productMap = new Map(products.map((p) => [p.id, p]));
+
     setCart((prev) => {
-      const next = prev
-        .map((item) => {
-          const latest = products.find((p) => p.id === item.product.id);
-          if (!latest || latest.stok_tersedia <= 0) return null;
-          return {
-            product: latest,
-            qty: Math.min(item.qty, latest.stok_tersedia),
-          };
-        })
-        .filter((entry): entry is CartItem => entry !== null);
-      if (
-        next.length === prev.length &&
-        next.every(
-          (entry, i) =>
-            entry.product.id === prev[i].product.id &&
-            entry.qty === prev[i].qty &&
-            entry.product.harga === prev[i].product.harga
-        )
-      ) {
-        return prev;
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const alerts: string[] = [];
+      const next: CartEntry[] = [];
+
+      for (const entry of prev) {
+        const latest = productMap.get(entry.product.id);
+        if (!latest || latest.stock <= 0) {
+          changed = true;
+          alerts.push(`${entry.product.name} sudah habis dan dihapus dari keranjang.`);
+          continue;
+        }
+        let qty = entry.qty;
+        if (qty > latest.stock) {
+          qty = latest.stock;
+          changed = true;
+          alerts.push(
+            `Stok ${latest.name} tersisa ${latest.stock}; jumlah di keranjang disesuaikan otomatis.`
+          );
+        }
+        if (latest.price !== entry.product.price) {
+          changed = true;
+          alerts.push(
+            `Harga ${latest.name} diperbarui menjadi ${formatRp(latest.price)}.`
+          );
+        }
+        if (
+          latest.stock !== entry.product.stock ||
+          latest.price !== entry.product.price ||
+          latest.name !== entry.product.name ||
+          qty !== entry.qty
+        ) {
+          changed = true;
+          next.push({product: latest, qty});
+        } else {
+          next.push(entry);
+        }
       }
-      return next;
+
+      if (alerts.length > 0) {
+        setStockAlerts((old) => [...alerts, ...old].slice(0, 6));
+      }
+      return changed ? next : prev;
     });
   }, [products]);
 
-  const showToast = useCallback((message: string) => {
-    setToast(message);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === message ? '' : prev));
-    }, 2400);
-  }, []);
+  const refreshCatalog = useCallback(
+    async (opts?: {silent?: boolean}) => {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      if (!opts?.silent) setIsRefreshing(true);
 
-  useEffect(() => {
-    if (autoConnectedNameRef.current) {
-      const connectedName = autoConnectedNameRef.current;
-      autoConnectedNameRef.current = '';
-      showToast(`Terhubung ke ${connectedName}`);
-    }
-  }, [showToast]);
-
-  const handleManualRefresh = async () => {
-    const remaining = getRemainingCooldownSeconds(config.tenantId);
-    if (remaining > 0 || refreshing) {
-      setCooldownLeft(remaining);
-      return;
-    }
-    writeLastManualRefresh(config.tenantId, Date.now());
-    setCooldownLeft(REFRESH_COOLDOWN_SECONDS);
-    await loadCatalog(config, true);
-    showToast('Katalog diperbarui');
-  };
-
-  const handleLogoClick = () => {
-    const state = logoTapRef.current;
-    state.count += 1;
-    if (state.resetTimer) window.clearTimeout(state.resetTimer);
-    if (state.count >= 5) {
-      state.count = 0;
-      requireAdminFor('setup');
-      return;
-    }
-    state.resetTimer = window.setTimeout(() => {
-      state.count = 0;
-    }, 2200);
-  };
-
-  const handleSaveConfig = (nextConfig: StoreConfig) => {
-    const saved = saveStoreConfig(nextConfig);
-    clearCatalogCache(saved.tenantId);
-    setSelectedType('ALL');
-    setSelectedCategory(ALL_CATEGORY);
-    setConfig(saved);
-    showToast('Profil toko disimpan');
-  };
-
-  const handleResetConfig = () => {
-    const fallback = resetStoreConfig();
-    clearCatalogCache(config.tenantId);
-    setSelectedType('ALL');
-    setSelectedCategory(ALL_CATEGORY);
-    setConfig(fallback);
-    showToast('Kembali ke mode demo');
-  };
-
-  const handleAddToCart = (product: Product, qty = 1) => {
-    if (product.stok_tersedia <= 0) return;
-    setCart((prev) => {
-      const existing = prev.find((entry) => entry.product.id === product.id);
-      if (!existing) {
-        return [...prev, {product, qty: Math.min(qty, product.stok_tersedia)}];
+      try {
+        const result = await fetchCatalogLive(settings);
+        setProducts(result.items);
+        setDataSource(result.source);
+        setLastFetchedAt(result.fetchedAt);
+        setCatalogWarning(result.warning || null);
+      } finally {
+        refreshInFlightRef.current = false;
+        setIsLoadingCatalog(false);
+        setIsRefreshing(false);
       }
-      const nextQty = Math.min(existing.qty + qty, product.stok_tersedia);
-      return prev.map((entry) =>
-        entry.product.id === product.id ? {product, qty: nextQty} : entry
-      );
-    });
-    showToast(`${product.nama} ditambahkan`);
-  };
-
-  const handleUpdateQty = (productId: string, nextQty: number) => {
-    if (nextQty <= 0) {
-      setCart((prev) => prev.filter((entry) => entry.product.id !== productId));
-      return;
-    }
-    setCart((prev) =>
-      prev.map((entry) =>
-        entry.product.id === productId
-          ? {...entry, qty: Math.min(nextQty, entry.product.stok_tersedia)}
-          : entry
-      )
-    );
-  };
-
-  const handleRemoveItem = (productId: string) => {
-    setCart((prev) => prev.filter((entry) => entry.product.id !== productId));
-  };
-
-  const handleClearCart = () => setCart([]);
-
-  // --- Role handlers ---
-  const handleRoleButtonClick = () => {
-    if (roleSession.role === 'admin') {
-      setAdminPanelOpen(true);
-      return;
-    }
-    if (roleSession.role === 'user' && activeMember) {
-      setUserPanelOpen(true);
-      return;
-    }
-    setAccountInitialTab('user');
-    setAccountReason('');
-    setAccountModalOpen(true);
-  };
-
-  const handleMemberAuthenticated = (member: MemberAccount) => {
-    setMembers(readMembers(config.tenantId));
-    setRoleSession({role: 'user', memberId: member.id});
-    showToast(`Masuk sebagai ${member.name.split(' ')[0]}`);
-  };
-
-  const handleAdminAuthenticated = () => {
-    setRoleSession({role: 'admin'});
-    if (pendingAdminTarget === 'setup') {
-      setSetupOpen(true);
-    } else {
-      setAdminPanelOpen(true);
-    }
-    setPendingAdminTarget('panel');
-    showToast('Mode Admin aktif');
-  };
-
-  const handleLogoutToGuest = () => {
-    setRoleSession({role: 'pembeli'});
-    showToast('Kembali ke mode Pembeli');
-  };
-
-  const handleToggleFavorite = (productId: string) => {
-    if (roleSession.role !== 'user' || !activeMember) {
-      setAccountInitialTab('user');
-      setAccountReason('Masuk atau daftar sebagai User untuk menyimpan produk favorit.');
-      setAccountModalOpen(true);
-      return;
-    }
-    const exists = activeMember.favorites.includes(productId);
-    const nextFavs = exists
-      ? activeMember.favorites.filter((id) => id !== productId)
-      : [...activeMember.favorites, productId];
-    const updatedMembers = updateMemberProfile(config.tenantId, activeMember.id, {
-      favorites: nextFavs,
-    });
-    setMembers(updatedMembers);
-    showToast(exists ? 'Dihapus dari favorit' : 'Disimpan ke favorit');
-  };
-
-  const handleUpdateMemberProfile = (patch: {name: string; address: string}) => {
-    if (!activeMember) return;
-    const updated = updateMemberProfile(config.tenantId, activeMember.id, patch);
-    setMembers(updated);
-  };
-
-  const handleOrderPlaced = useCallback(
-    (
-      order: MarketplaceOrderPayload,
-      syncStatus: 'sent' | 'skipped_demo' | 'timeout_or_error'
-    ) => {
-      const next = appendOrderRecord(config.tenantId, {
-        order,
-        status: 'BARU',
-        role: roleSession.role === 'user' ? 'user' : 'pembeli',
-        memberId: roleSession.role === 'user' ? roleSession.memberId : undefined,
-        syncStatus,
-        updatedAt: new Date().toISOString(),
-      });
-      setOrders(next);
     },
-    [config.tenantId, roleSession]
+    [settings]
   );
 
-  const handleOrderLocationUpdated = useCallback(
-    (orderId: string, shareloc: ShareLocation) => {
-      setOrders((prev) => {
-        const next = prev.map((rec) =>
-          rec.order.order_id === orderId
-            ? {
-                ...rec,
-                order: {...rec.order, shareloc, maps_url: shareloc.maps_url},
-                updatedAt: new Date().toISOString(),
-              }
-            : rec
+  const scheduleDebouncedRefresh = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void refreshCatalog({silent: true});
+    }, SSE_DEBOUNCE_MS);
+  }, [refreshCatalog]);
+
+  // Initial info & catalog fetch on mount or settings change
+  useEffect(() => {
+    let active = true;
+    void fetchCoopInfo(settings).then((info) => {
+      if (active && info) setCoopInfo(info);
+    });
+    void refreshCatalog();
+    return () => {
+      active = false;
+    };
+  }, [settings, refreshCatalog]);
+
+  // SSE realtime stream with exponential backoff (3s -> 6s -> 12s -> max 30s)
+  useEffect(() => {
+    if (!isSafeHttpUrl(settings.bridgeBaseUrl) || typeof EventSource === 'undefined') {
+      sseConnectedRef.current = false;
+      setSseConnected(false);
+      return;
+    }
+
+    let source: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+    let closed = false;
+
+    const cleanupSource = () => {
+      if (source) {
+        source.close();
+        source = null;
+      }
+    };
+
+    const connect = () => {
+      if (closed) return;
+      cleanupSource();
+
+      try {
+        source = new EventSource(`${settings.bridgeBaseUrl}/api/public/stream`);
+      } catch {
+        sseConnectedRef.current = false;
+        setSseConnected(false);
+        return;
+      }
+
+      const markLive = () => {
+        attempt = 0;
+        sseConnectedRef.current = true;
+        setSseConnected(true);
+      };
+
+      source.addEventListener('open', markLive);
+      source.addEventListener('catalog-ready', () => {
+        markLive();
+        scheduleDebouncedRefresh();
+      });
+      source.addEventListener('catalog-updated', () => {
+        markLive();
+        scheduleDebouncedRefresh();
+      });
+
+      source.onerror = () => {
+        cleanupSource();
+        sseConnectedRef.current = false;
+        setSseConnected(false);
+        if (closed) return;
+        const delay = BACKOFF_STEPS_MS[Math.min(attempt, BACKOFF_STEPS_MS.length - 1)];
+        attempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      cleanupSource();
+      sseConnectedRef.current = false;
+      setSseConnected(false);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [settings.bridgeBaseUrl, scheduleDebouncedRefresh]);
+
+  // Fallback polling every 30s ONLY when SSE is disconnected & tab is visible
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (!sseConnectedRef.current && document.visibilityState === 'visible') {
+        void refreshCatalog({silent: true});
+      }
+    }, FALLBACK_POLL_MS);
+
+    return () => window.clearInterval(interval);
+  }, [refreshCatalog]);
+
+  // Refresh once when returning to tab or regaining connectivity
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshCatalog({silent: true});
+      }
+    };
+    const onOnline = () => {
+      void refreshCatalog();
+    };
+
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [refreshCatalog]);
+
+  // --- Role & Admin-gated actions ---
+  const openAccessModal = useCallback((tab?: AccessRole, notice?: string) => {
+    setAccessInitialTab(tab);
+    setAccessNotice(notice || null);
+    setAccessOpen(true);
+  }, []);
+
+  const requestOpenSettings = useCallback(() => {
+    if (!isAdmin) {
+      openAccessModal(
+        'admin',
+        'Hanya Admin yang dapat mengubah Pengaturan Ongkir, WA, dan koneksi aplikasi.'
+      );
+      return;
+    }
+    setSettingsOpen(true);
+  }, [isAdmin, openAccessModal]);
+
+  const requestOpenImageManager = useCallback(
+    (productId?: string) => {
+      if (!isAdmin) {
+        openAccessModal(
+          'admin',
+          'Hanya Admin yang dapat menambah atau mengganti gambar produk.'
         );
-        writeOrderRecords(config.tenantId, next);
+        return;
+      }
+      setImageManagerProductId(productId || null);
+      setImageManagerOpen(true);
+    },
+    [isAdmin, openAccessModal]
+  );
+
+  const requestOpenUsersManager = useCallback(() => {
+    if (!isAdmin) {
+      openAccessModal('admin', 'Hanya Admin yang dapat melihat Data User aplikasi.');
+      return;
+    }
+    setUsersModalOpen(true);
+  }, [isAdmin, openAccessModal]);
+
+  const handleSyncUserOne = useCallback(
+    async (user: RegisteredUserRecord) => {
+      if (!isAdmin) return;
+      const result = await syncUserToCentralDb(settings, user);
+      const updated = updateUserSyncState(user.userId, {
+        syncStatus: result.ok ? 'synced' : 'pending',
+        syncMethod: result.method ?? user.syncMethod,
+        lastSyncedAt: result.ok ? result.syncedAt || new Date().toISOString() : user.lastSyncedAt,
+        syncNote: result.message,
+      });
+      setUsersDirectory(updated);
+    },
+    [isAdmin, settings]
+  );
+
+  const handleSyncAllUsers = useCallback(async () => {
+    if (!isAdmin) return;
+    const current = readUsersDirectory();
+    for (const user of current) {
+      const result = await syncUserToCentralDb(settings, user);
+      const updated = updateUserSyncState(user.userId, {
+        syncStatus: result.ok ? 'synced' : 'pending',
+        syncMethod: result.method ?? user.syncMethod,
+        lastSyncedAt: result.ok ? result.syncedAt || new Date().toISOString() : user.lastSyncedAt,
+        syncNote: result.message,
+      });
+      setUsersDirectory(updated);
+    }
+  }, [isAdmin, settings]);
+
+  const handleDeleteDirectoryUser = useCallback(
+    (userId: string) => {
+      if (!isAdmin) return;
+      setUsersDirectory(removeUserFromDirectory(userId));
+    },
+    [isAdmin]
+  );
+
+  const handleSelectBuyer = useCallback(() => {
+    lockAdminSession();
+    setUsersModalOpen(false);
+    setRole('buyer');
+    persistRolePreference('buyer');
+  }, []);
+
+  const handleSaveUser = useCallback(
+    (profileInput: Omit<UserProfile, 'updatedAt'>) => {
+      const saved = saveUserProfile(profileInput);
+      const {record, list} = upsertUserInDirectory(saved);
+      setUsersDirectory(list);
+      lockAdminSession();
+      setUsersModalOpen(false);
+      setUserProfile(saved);
+      setRole('user');
+      persistRolePreference('user');
+      setDraft((prev) => ({
+        ...prev,
+        customerName: saved.name,
+        customerPhone: saved.phone,
+        customerAddress: saved.address || prev.customerAddress,
+        customerLat: saved.lat ?? prev.customerLat,
+        customerLng: saved.lng ?? prev.customerLng,
+      }));
+      // Background sync to central DB (Bridge /api/public/user -> GAS registerUser)
+      void syncUserToCentralDb(settings, record).then((result) => {
+        const updated = updateUserSyncState(record.userId, {
+          syncStatus: result.ok ? 'synced' : 'pending',
+          syncMethod: result.method ?? record.syncMethod,
+          lastSyncedAt: result.ok
+            ? result.syncedAt || new Date().toISOString()
+            : record.lastSyncedAt,
+          syncNote: result.message,
+        });
+        setUsersDirectory(updated);
+      });
+    },
+    [settings]
+  );
+
+  const handleClearUser = useCallback(() => {
+    clearUserProfile();
+    setUserProfile(null);
+    setRole('buyer');
+    persistRolePreference('buyer');
+  }, []);
+
+  const handleAdminUnlocked = useCallback(() => {
+    setRole('admin');
+    setAccessNotice(null);
+  }, []);
+
+  const handleAdminLock = useCallback(() => {
+    lockAdminSession();
+    setSettingsOpen(false);
+    setImageManagerOpen(false);
+    setUsersModalOpen(false);
+    setRole(userProfile ? 'user' : 'buyer');
+  }, [userProfile]);
+
+  const handleSetImageOverride = useCallback(
+    (productId: string, url: string): boolean => {
+      if (!isAdmin) return false;
+      const next = {...imageOverrides, [productId]: url};
+      const ok = writeProductImageOverrides(next);
+      if (!ok) return false;
+      setImageOverrides(next);
+      void saveImageOverridesToCentralDb(effectiveSettings, next);
+      return true;
+    },
+    [isAdmin, imageOverrides, effectiveSettings]
+  );
+
+  const handleRemoveImageOverride = useCallback(
+    (productId: string) => {
+      if (!isAdmin) return;
+      setImageOverrides((prev) => {
+        const next = {...prev};
+        delete next[productId];
+        writeProductImageOverrides(next);
+        void saveImageOverridesToCentralDb(effectiveSettings, next);
         return next;
       });
     },
-    [config.tenantId]
+    [isAdmin, effectiveSettings]
   );
 
-  const handleReorder = (rec: StoredOrderRecord) => {
-    const restocked: CartItem[] = [];
-    for (const item of rec.order.items) {
-      const product = products.find((p) => p.id === item.id);
-      if (product && product.stok_tersedia > 0) {
-        restocked.push({product, qty: Math.min(item.qty, product.stok_tersedia)});
-      }
-    }
-    if (restocked.length === 0) {
-      showToast('Produk di pesanan ini sedang habis');
-      return;
-    }
-    setCart(restocked);
-    setUserPanelOpen(false);
-    setCartOpen(true);
-  };
+  const handleClearAllImageOverrides = useCallback(() => {
+    if (!isAdmin) return;
+    setImageOverrides({});
+    writeProductImageOverrides({});
+    void saveImageOverridesToCentralDb(effectiveSettings, {});
+  }, [isAdmin, effectiveSettings]);
 
-  // --- Admin handlers ---
-  const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
-    setOrders(updateOrderRecordStatus(config.tenantId, orderId, status));
-  };
+  // --- Storefront & Cart handlers ---
+  const handleToggleFavorite = useCallback((productId: string) => {
+    setFavorites((prev) =>
+      prev.includes(productId)
+        ? prev.filter((id) => id !== productId)
+        : [productId, ...prev]
+    );
+  }, []);
 
-  const handlePatchProduct = (productId: string, patch: Partial<Product>) => {
-    setOverrides((prev) => {
-      const isAdded = prev.added.some((p) => p.id === productId);
-      const next: ProductOverrides = isAdded
-        ? {
-            ...prev,
-            added: prev.added.map((p) => (p.id === productId ? {...p, ...patch} : p)),
-          }
-        : {
-            ...prev,
-            patched: {
-              ...prev.patched,
-              [productId]: {...prev.patched[productId], ...patch},
-            },
-          };
-      writeProductOverrides(config.tenantId, next);
-      return next;
-    });
-  };
-
-  const handleAddProduct = (product: Product) => {
-    setOverrides((prev) => {
-      const next: ProductOverrides = {
-        ...prev,
-        added: [product, ...prev.added],
-      };
-      writeProductOverrides(config.tenantId, next);
-      return next;
-    });
-    showToast(`${product.nama} ditambahkan`);
-  };
-
-  const handleDeleteProduct = (productId: string) => {
-    setOverrides((prev) => {
-      const next: ProductOverrides = {
-        patched: prev.patched,
-        added: prev.added.filter((p) => p.id !== productId),
-        deletedIds: Array.from(new Set([...prev.deletedIds, productId])),
-      };
-      writeProductOverrides(config.tenantId, next);
-      return next;
-    });
-    showToast('Produk dihapus dari tampilan lokal');
-  };
-
-  const handleResetOverrides = () => {
-    clearProductOverrides(config.tenantId);
-    setOverrides({patched: {}, added: [], deletedIds: []});
-    showToast('Produk kembali sesuai sumber katalog');
-  };
-
-  const typeCounts = useMemo(() => {
-    let subsidi = 0;
-    let nonSubsidi = 0;
-    let umkm = 0;
-    for (const item of products) {
-      if (item.jenis_barang === 'SUBSIDI') subsidi += 1;
-      else if (item.jenis_barang === 'UMKM') umkm += 1;
-      else nonSubsidi += 1;
-    }
-    return [
-      {key: 'ALL' as const, label: 'Semua Jenis', count: products.length},
-      {key: 'SUBSIDI' as const, label: 'Subsidi', count: subsidi},
-      {key: 'NON_SUBSIDI' as const, label: 'Non-Subsidi', count: nonSubsidi},
-      {key: 'UMKM' as const, label: 'UMKM', count: umkm},
-    ];
-  }, [products]);
-
-  const categoryCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    counts.set(ALL_CATEGORY, products.length);
-    for (const item of products) {
-      const cat = item.kategori || 'Umum';
-      counts.set(cat, (counts.get(cat) || 0) + 1);
-    }
-    return Array.from(counts.entries());
-  }, [products]);
-
-  const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = products.filter((item) => {
-      const matchType = selectedType === 'ALL' || item.jenis_barang === selectedType;
-      if (!matchType) return false;
-      const matchCategory = selectedCategory === ALL_CATEGORY || item.kategori === selectedCategory;
-      if (!matchCategory) return false;
-      if (!q) return true;
-      return (
-        item.nama.toLowerCase().includes(q) ||
-        item.kategori.toLowerCase().includes(q) ||
-        getProductTypeLabel(item.jenis_barang).toLowerCase().includes(q) ||
-        item.kode_produk.toLowerCase().includes(q) ||
-        item.deskripsi_singkat.toLowerCase().includes(q)
+  const handleAddToCart = useCallback((product: MartProduct) => {
+    if (product.stock <= 0) return;
+    setSubmitError(null);
+    setCart((prev) => {
+      const existing = prev.find((e) => e.product.id === product.id);
+      if (!existing) return [...prev, {product, qty: 1}];
+      if (existing.qty >= product.stock) return prev;
+      return prev.map((e) =>
+        e.product.id === product.id ? {product, qty: e.qty + 1} : e
       );
     });
+  }, []);
 
-    if (sortBy === 'price_asc') return [...list].sort((a, b) => a.harga - b.harga);
-    if (sortBy === 'price_desc') return [...list].sort((a, b) => b.harga - a.harga);
-    if (sortBy === 'name_asc') return [...list].sort((a, b) => a.nama.localeCompare(b.nama, 'id'));
-    return list;
-  }, [products, searchQuery, selectedType, selectedCategory, sortBy]);
+  const handleUpdateCartQty = useCallback((productId: string, nextQty: number) => {
+    setSubmitError(null);
+    setCart((prev) => {
+      if (nextQty <= 0) return prev.filter((e) => e.product.id !== productId);
+      return prev.map((e) => {
+        if (e.product.id !== productId) return e;
+        const clamped = Math.min(e.product.stock, nextQty);
+        return {...e, qty: clamped};
+      });
+    });
+  }, []);
 
-  const cartCount = useMemo(() => cart.reduce((sum, entry) => sum + entry.qty, 0), [cart]);
+  const handleRemoveCartItem = useCallback((productId: string) => {
+    setCart((prev) => prev.filter((e) => e.product.id !== productId));
+  }, []);
+
+  const handleRestoreCartItem = useCallback((entry: CartEntry) => {
+    setCart((prev) => {
+      const existing = prev.find((e) => e.product.id === entry.product.id);
+      if (existing) return prev;
+      return [...prev, entry];
+    });
+  }, []);
+
+  const handleReorder = useCallback(
+    (order: OrderRecord) => {
+      const productMap = new Map(products.map((p) => [p.id, p]));
+      const alerts: string[] = [];
+      const rebuilt: CartEntry[] = [];
+
+      for (const item of order.items) {
+        const live = productMap.get(item.productId);
+        if (!live || live.stock <= 0) {
+          alerts.push(`${item.name} sedang habis dan tidak ditambahkan.`);
+          continue;
+        }
+        const qty = Math.min(item.qty, live.stock);
+        if (qty < item.qty) {
+          alerts.push(`Stok ${live.name} tersisa ${live.stock}; jumlah disesuaikan.`);
+        }
+        rebuilt.push({product: live, qty});
+      }
+
+      if (rebuilt.length > 0) {
+        setCart(rebuilt);
+      }
+      if (alerts.length > 0) {
+        setStockAlerts(alerts.slice(0, 6));
+      }
+      setHistoryOpen(false);
+      setCartOpen(true);
+    },
+    [products]
+  );
+
+  const handleDraftChange = useCallback((patch: Partial<BuyerDraft>) => {
+    setDraft((prev) => ({...prev, ...patch}));
+  }, []);
+
+  const buildOrderRecordFromInput = useCallback(
+    (
+      orderId: string,
+      syncedToServer: boolean,
+      serverStatus: OrderRecord['serverStatus'],
+      payload: CheckoutFormPayload,
+      items: CartEntry[],
+      totals: {itemsSubtotal: number; deliveryFee: number; total: number}
+    ): OrderRecord => {
+      const mappedItems = items.map((entry) => ({
+        productId: entry.product.id,
+        sku: entry.product.sku,
+        name: entry.product.name,
+        unit: entry.product.unit,
+        qty: entry.qty,
+        price: entry.product.price,
+        subtotal: entry.product.price * entry.qty,
+      }));
+
+      const draftOrder = {
+        orderId,
+        customerName: payload.customerName,
+        customerPhone: payload.customerPhone,
+        customerAddress: payload.customerAddress,
+        paymentMethod: payload.paymentMethod,
+        deliveryMode: payload.deliveryMode,
+        distanceKm: payload.distanceKm,
+        itemsSubtotal: totals.itemsSubtotal,
+        deliveryFee: totals.deliveryFee,
+        total: totals.total,
+        notes: payload.notes,
+        customerLat: payload.customerLat ?? null,
+        customerLng: payload.customerLng ?? null,
+        items: mappedItems,
+      };
+
+      const waMessage = buildWhatsappOrderMessage(coopInfo.coopName, draftOrder);
+      const waUrl = buildWhatsappLink(effectiveSettings.adminWaNumber, waMessage);
+
+      return {
+        ...draftOrder,
+        createdAt: new Date().toISOString(),
+        syncedToServer,
+        serverStatus,
+        waMessage,
+        waUrl,
+      };
+    },
+    [coopInfo.coopName, effectiveSettings.adminWaNumber]
+  );
+
+  const handleSubmitCheckout = useCallback(
+    async (payload: CheckoutFormPayload) => {
+      if (submitLockRef.current || cart.length === 0) return;
+      submitLockRef.current = true;
+      setIsSubmittingOrder(true);
+      setSubmitError(null);
+      setRetryMessage(null);
+
+      const snapshotItems = [...cart];
+      const localSubtotal = snapshotItems.reduce(
+        (sum, entry) => sum + entry.product.price * entry.qty,
+        0
+      );
+      const localDeliveryFee =
+        payload.deliveryMode === 'DELIVERY' ? Math.round(payload.deliveryFee) : 0;
+
+      try {
+        const res = await submitOrderToBridge(settings, {
+          ...payload,
+          items: snapshotItems,
+        });
+
+        if (res.kind === 'tenant_mismatch') {
+          setSubmitError(res.message);
+          return;
+        }
+
+        if (res.kind === 'created') {
+          const record = buildOrderRecordFromInput(
+            res.orderId,
+            true,
+            'created',
+            payload,
+            snapshotItems,
+            {
+              itemsSubtotal: res.itemsSubtotal,
+              deliveryFee: res.deliveryFee,
+              total: res.total,
+            }
+          );
+          setOrders(prependOrderHistory(record));
+          setActiveOrder(record);
+          setLastSubmittedItems(null);
+          setCart([]);
+          setDraft((prev) => ({...prev, notes: ''}));
+          setStockAlerts([]);
+          setCartOpen(false);
+          void refreshCatalog({silent: true});
+          return;
+        }
+
+        // HTTP 429 / network error / timeout -> keep cart, generate WA-TMP-XXXX
+        const tempId = generateTempOrderRef();
+        const fallbackRecord = buildOrderRecordFromInput(
+          tempId,
+          false,
+          'server_busy',
+          payload,
+          snapshotItems,
+          {
+            itemsSubtotal: localSubtotal,
+            deliveryFee: localDeliveryFee,
+            total: localSubtotal + localDeliveryFee,
+          }
+        );
+        setLastSubmittedItems(snapshotItems);
+        setOrders(prependOrderHistory(fallbackRecord));
+        setActiveOrder(fallbackRecord);
+        setCartOpen(false);
+      } finally {
+        submitLockRef.current = false;
+        setIsSubmittingOrder(false);
+      }
+    },
+    [cart, settings, buildOrderRecordFromInput, refreshCatalog]
+  );
+
+  const handleRetryServerSubmit = useCallback(async () => {
+    if (!activeOrder || activeOrder.syncedToServer || isRetryingOrder) return;
+    setIsRetryingOrder(true);
+    setRetryMessage(null);
+
+    const retryItems: CartEntry[] =
+      lastSubmittedItems && lastSubmittedItems.length > 0
+        ? lastSubmittedItems
+        : activeOrder.items.map((it) => ({
+            product: {
+              id: it.productId,
+              sku: it.sku,
+              name: it.name,
+              category: '',
+              price: it.price,
+              stock: it.qty,
+              unit: it.unit,
+              description: '',
+              photoUrl: '',
+              status: 'TAMPIL',
+            },
+            qty: it.qty,
+          }));
+
+    try {
+      const payload: CheckoutFormPayload = {
+        customerName: activeOrder.customerName,
+        customerPhone: activeOrder.customerPhone,
+        customerAddress: activeOrder.customerAddress,
+        paymentMethod: activeOrder.paymentMethod,
+        deliveryMode: activeOrder.deliveryMode,
+        distanceKm: activeOrder.distanceKm,
+        deliveryFee: activeOrder.deliveryFee,
+        notes: activeOrder.notes,
+        customerLat: activeOrder.customerLat ?? null,
+        customerLng: activeOrder.customerLng ?? null,
+      };
+
+      const res = await submitOrderToBridge(settings, {
+        ...payload,
+        items: retryItems,
+      });
+
+      if (res.kind === 'created') {
+        const updated = buildOrderRecordFromInput(
+          res.orderId,
+          true,
+          'created',
+          payload,
+          retryItems,
+          {
+            itemsSubtotal: res.itemsSubtotal,
+            deliveryFee: res.deliveryFee,
+            total: res.total,
+          }
+        );
+        setOrders(prependOrderHistory(updated));
+        setActiveOrder(updated);
+        setLastSubmittedItems(null);
+        setCart([]);
+        setStockAlerts([]);
+        void refreshCatalog({silent: true});
+      } else {
+        setRetryMessage(res.message);
+      }
+    } finally {
+      setIsRetryingOrder(false);
+    }
+  }, [activeOrder, isRetryingOrder, lastSubmittedItems, settings, buildOrderRecordFromInput, refreshCatalog]);
+
+  const handleSaveSettings = useCallback(
+    (next: MartSettings) => {
+      if (!isAdmin) return;
+      const saved = saveMartSettings(next);
+      setSettings(saved);
+    },
+    [isAdmin]
+  );
+
+  const handleResetSettings = useCallback(() => {
+    if (!isAdmin) return;
+    const restored = resetMartSettings();
+    setSettings(restored);
+    setSettingsOpen(false);
+  }, [isAdmin]);
+
+  const jumpToCatalog = useCallback((category?: string) => {
+    if (category) setActiveCategory(category);
+    const el = document.getElementById('katalog');
+    if (el) el.scrollIntoView({behavior: 'smooth', block: 'start'});
+  }, []);
+
+  const totalCartItems = useMemo(
+    () => cart.reduce((sum, entry) => sum + entry.qty, 0),
+    [cart]
+  );
   const cartSubtotal = useMemo(
-    () => cart.reduce((sum, entry) => sum + entry.product.harga * entry.qty, 0),
+    () => cart.reduce((sum, entry) => sum + entry.product.price * entry.qty, 0),
     [cart]
   );
 
-  const getQtyInCart = (productId: string): number =>
-    cart.find((entry) => entry.product.id === productId)?.qty ?? 0;
+  const syncState: LiveSyncState = isRefreshing
+    ? 'updating'
+    : sseConnected || dataSource === 'bridge' || dataSource === 'gas'
+      ? 'live'
+      : 'saved';
 
-  const isFavorite = (productId: string): boolean =>
-    Boolean(activeMember?.favorites.includes(productId));
+  const syncLabel =
+    syncState === 'updating'
+      ? 'Memperbarui...'
+      : syncState === 'live'
+        ? 'Stok Live'
+        : 'Mode Tersimpan';
 
-  const roleButtonLabel =
-    roleSession.role === 'admin'
+  const roleShortLabel =
+    role === 'admin'
       ? 'Admin'
-      : activeMember
-        ? activeMember.name.split(' ')[0]
-        : 'Masuk';
+      : role === 'user'
+        ? userProfile?.name.split(' ')[0] || 'User'
+        : 'Pembeli';
+
+  const detailQty = detailProduct
+    ? cart.find((e) => e.product.id === detailProduct.id)?.qty || 0
+    : 0;
 
   return (
-    <div className="flex min-h-dvh flex-col bg-[#F6F7F9] text-[#132232]">
-      {/* Slim sticky single-bar header (~56px) with subtle Merah Putih top hairline */}
-      <header className="pt-safe sticky top-0 z-30 border-b border-[#E2E5EB] bg-white/95 backdrop-blur-md">
-        <div
-          className="h-[3px] w-full"
-          style={{
-            background: `linear-gradient(90deg, ${config.themeColor} 0%, ${config.themeColor} 68%, ${config.accentColor} 100%)`,
-          }}
-        />
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:gap-4 sm:px-6">
-          {/* Brand zone: logo clickable 5x to open /setup */}
-          <button
-            type="button"
-            onClick={handleLogoClick}
-            className="flex min-w-0 shrink-0 items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2"
-            title={config.storeName}
+    <div className="min-h-dvh bg-[#F6F7F9] text-[#132232]">
+      {/* Clean 3-zone top bar */}
+      <header className="sticky top-0 z-30 border-b border-[#E2E5EB] bg-white/95 backdrop-blur-sm print:hidden">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:gap-8 sm:px-6">
+          {/* Zone 1: Brand mark */}
+          <a
+            href="#katalog"
+            onClick={(e) => {
+              e.preventDefault();
+              jumpToCatalog('Semua');
+            }}
+            className="flex min-w-0 items-center gap-2.5 whitespace-nowrap shrink-0"
           >
-            <StoreLogo config={config} size="sm" />
-            <span className="truncate font-display text-base font-bold tracking-tight text-[#132232] sm:text-lg whitespace-nowrap">
-              {config.storeName}
+            <StoreLogo
+              logoUrl={coopInfo.logoUrl}
+              coopName={coopInfo.coopName}
+              themeColor={coopInfo.themeColor}
+              accentColor={coopInfo.accentColor}
+              size="sm"
+            />
+            <span className="truncate text-base font-bold tracking-tight text-[#132232]">
+              {coopInfo.coopName}
             </span>
-          </button>
+          </a>
 
-          {/* Desktop inline search */}
-          <div className="hidden max-w-md flex-1 md:block">
-            <label className="relative block">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#647080]" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari beras, LPG 3kg, Minyakita, kopi, camilan..."
-                className="h-10 w-full rounded-xl border border-[#D7DCE5] bg-[#F6F7F9] pl-10 pr-9 text-sm text-[#132232] placeholder:text-[#7B8694] transition focus:border-[var(--brand-primary)] focus:bg-white focus:outline-none"
-              />
-              {searchQuery ? (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Hapus pencarian"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-[#647080] hover:text-[#132232]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              ) : null}
-            </label>
-          </div>
-
-          {/* Right actions: Role/Account + Cart (labeled clearly on mobile for older villagers) */}
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {/* Zone 2: Clean single-line text navigation */}
+          <nav
+            aria-label="Navigasi utama"
+            className="hidden items-center gap-7 text-sm font-medium text-[#4A5665] md:flex"
+          >
             <button
               type="button"
-              onClick={handleRoleButtonClick}
-              aria-label={`Akun saat ini: ${roleButtonLabel}`}
-              style={
-                roleSession.role === 'admin'
-                  ? {borderColor: config.themeColor, color: config.themeColor}
-                  : undefined
-              }
-              className="flex h-10 min-w-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#D7DCE5] bg-white px-2.5 text-xs font-semibold text-[#132232] transition hover:bg-[#F6F7F9] active:scale-[0.98] sm:h-11 sm:px-3 whitespace-nowrap shrink-0"
+              onClick={() => jumpToCatalog('Semua')}
+              className="whitespace-nowrap shrink-0 transition hover:text-[#132232]"
             >
-              {roleSession.role === 'admin' ? (
-                <ShieldCheck className="h-4 w-4 shrink-0" />
-              ) : (
-                <User className="h-4 w-4 shrink-0 text-[#556171]" />
-              )}
-              <span className="max-w-[74px] truncate">
-                {roleSession.role === 'admin'
-                  ? 'Admin'
-                  : activeMember
-                    ? activeMember.name.split(' ')[0]
-                    : 'Akun'}
-              </span>
+              Katalog
             </button>
+            <button
+              type="button"
+              onClick={() => jumpToCatalog('Favorit')}
+              className="whitespace-nowrap shrink-0 transition hover:text-[#132232]"
+            >
+              Favorit{favorites.length > 0 ? ` (${favorites.length})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              className="whitespace-nowrap shrink-0 transition hover:text-[#132232]"
+            >
+              Pesanan{orders.length > 0 ? ` (${orders.length})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => openAccessModal()}
+              className="whitespace-nowrap shrink-0 transition hover:text-[#132232]"
+            >
+              {roleShortLabel}
+            </button>
+          </nav>
 
+          {/* Zone 3: Single primary action */}
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={() => setCartOpen(true)}
-              aria-label={`Buka keranjang (${cartCount} barang)`}
-              className="relative flex h-10 min-w-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#D7DCE5] bg-white px-2.5 text-xs font-semibold text-[#132232] transition hover:bg-[#F6F7F9] active:scale-[0.98] sm:h-11 sm:px-3.5 sm:text-sm"
+              aria-label={`Buka keranjang (${totalCartItems} barang)`}
+              className="inline-flex h-10 items-center gap-2 rounded-xl px-4 text-xs font-semibold text-white transition hover:opacity-95 whitespace-nowrap shrink-0 sm:text-sm"
+              style={{backgroundColor: coopInfo.themeColor}}
             >
-              <ShoppingBag className="h-4.5 w-4.5 shrink-0" style={{color: config.themeColor}} />
-              <span className="whitespace-nowrap">Keranjang</span>
-              {cartCount > 0 ? (
-                <span
-                  style={{backgroundColor: config.themeColor}}
-                  className="flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 text-[11px] font-bold leading-none text-white tabular-nums"
-                >
-                  {cartCount}
-                </span>
-              ) : null}
+              <ShoppingCart className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Keranjang</span>
+              {totalCartItems > 0 && (
+                <span className="tabular-nums opacity-95">({totalCartItems})</span>
+              )}
             </button>
           </div>
         </div>
       </header>
 
-      <main
-        className={`mx-auto w-full max-w-6xl flex-1 px-4 pt-4 sm:px-6 sm:pt-6 ${
-          cartCount > 0 ? 'pb-28 md:pb-16' : 'pb-16'
-        }`}
-      >
-        {/* Merah Putih Editorial Split Hero Card */}
-        <section className="overflow-hidden rounded-2xl border border-[#E2E5EB] bg-white shadow-xs sm:rounded-3xl">
-          <div
-            className="h-1 w-full"
-            style={{
-              background: `linear-gradient(90deg, ${config.themeColor} 0%, ${config.themeColor} 58%, ${config.accentColor} 100%)`,
-            }}
+      <main className="mx-auto max-w-6xl space-y-6 px-4 pb-28 pt-4 sm:space-y-8 sm:px-6 sm:pb-16 sm:pt-6 print:hidden">
+        {/* Inviting Storefront Hero with Studio Photo & Measured Scrim */}
+        <section
+          aria-label="Profil koperasi"
+          className="relative overflow-hidden rounded-2xl bg-[#16341A] shadow-sm"
+        >
+          <img
+            src={HERO_BANNER_IMAGE}
+            alt="Suasana etalase modern KDKMP Desa Gintangan"
+            className="absolute inset-0 h-full w-full object-cover object-center"
           />
-          <div className="grid grid-cols-1 items-stretch md:grid-cols-12">
-            <div className="flex flex-col justify-center p-5 sm:p-8 md:col-span-7 md:py-9 lg:p-10">
-              <div className="flex items-center gap-3.5">
-                <StoreLogo
-                  config={config}
-                  size="lg"
-                  className="ring-2 ring-[#C9971C]/45"
-                />
-                <div className="min-w-0">
-                  <p className="font-display text-sm font-bold text-[#132232] sm:text-base">
-                    {config.storeName}
-                  </p>
-                  <p className="mt-0.5 flex items-center gap-1 text-xs font-medium text-[#556171]">
-                    <MapPin className="h-3.5 w-3.5 shrink-0" style={{color: config.themeColor}} />
-                    <span className="truncate">{config.coopAddress}</span>
-                  </p>
-                </div>
-              </div>
+          <div
+            className="absolute inset-0 bg-gradient-to-r from-[#0F2412]/90 via-[#112A14]/72 to-[#112A14]/35"
+            aria-hidden="true"
+          />
 
-              <h1 className="text-balance mt-4 font-display text-[1.65rem] font-extrabold leading-[1.16] tracking-tight text-[#132232] sm:text-3xl lg:text-[2.4rem]">
-                Pesan sembako &amp; barang harian jadi mudah.
-              </h1>
-
-              <p className="mt-2.5 max-w-[48ch] text-sm leading-relaxed text-[#475466] sm:text-[15px]">
-                Etalase perantara untuk pesan lewat WhatsApp — tidak perlu daftar akun. Transaksi
-                dan pembayaran sebenarnya tetap diproses melalui aplikasi{' '}
-                <strong>KDKMP Desa Gintangan</strong>.
-              </p>
-
-              <div className="mt-5 flex flex-wrap items-center gap-3">
-                <a
-                  href="#katalog"
-                  style={{backgroundColor: config.themeColor}}
-                  className="inline-flex h-12 items-center gap-2 rounded-xl px-6 text-sm font-bold text-white transition hover:opacity-95 active:scale-[0.98] whitespace-nowrap"
-                >
-                  <span>Mulai Pilih Barang</span>
-                  <ArrowRight className="h-4 w-4" />
-                </a>
-                <a
-                  href="#cara-pesan"
-                  className="inline-flex h-12 items-center px-3 text-sm font-semibold text-[#3C4A5C] underline-offset-4 transition hover:text-[#132232] hover:underline whitespace-nowrap"
-                >
-                  Cara Pesan
-                </a>
-              </div>
-
-              <div className="mt-6 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[#EAEDF2] pt-4 text-xs text-[#556171]">
-                <span>Subsidi gratis ongkir antar</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">
-                  Non-Subsidi &amp; UMKM min. {formatRupiah(config.minDeliveryAmount)}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>Pesan lewat WhatsApp</span>
-              </div>
-            </div>
-
-            <div className="relative h-48 overflow-hidden bg-[#ECEFF4] sm:h-60 md:col-span-5 md:h-auto">
-              {!heroImgError ? (
-                <>
-                  <img
-                    src={HERO_IMAGE_URL}
-                    alt={`Display produk ${config.storeName}`}
-                    loading="eager"
-                    referrerPolicy="no-referrer"
-                    onError={() => setHeroImgError(true)}
-                    className="h-full w-full object-cover object-[72%_center]"
+          <div className="relative z-10 flex flex-col justify-between gap-6 p-6 sm:p-8 lg:min-h-[280px] lg:flex-row lg:items-end lg:p-10">
+            <div className="max-w-2xl space-y-3 text-white">
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-white/85">
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      syncState === 'live'
+                        ? 'bg-emerald-400'
+                        : syncState === 'updating'
+                          ? 'bg-amber-300'
+                          : 'bg-slate-300'
+                    }`}
+                    aria-hidden="true"
                   />
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-tr from-[#132232]/20 via-transparent to-[#C9971C]/10" />
-                </>
-              ) : (
-                <div
-                  className="flex h-full w-full flex-col items-center justify-center gap-3 p-8 text-center text-white"
-                  style={{
-                    background: `linear-gradient(135deg, ${config.themeColor}, #132232)`,
-                  }}
-                >
-                  <StoreLogo config={config} size="lg" />
-                  <span className="font-display text-xl font-bold">{config.storeName}</span>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        {/* Catalog Section */}
-        <section id="katalog" className="scroll-mt-20 pt-8 sm:pt-10">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <div>
-              <h2 className="font-display text-xl font-bold tracking-tight text-[#132232] sm:text-2xl">
-                Katalog Produk
-              </h2>
-              <p className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-[#556171]">
-                <span>{getSourceLabel(catalogSource, isStale)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">Diperbarui {formatRelativeTime(lastFetchedAt)}</span>
-                {hasOverrides ? (
+                  {syncLabel}
+                </span>
+                {lastFetchedAt && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span>Disesuaikan Admin</span>
+                    <span>Diperbarui {formatRelativeTime(lastFetchedAt)}</span>
                   </>
-                ) : null}
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="relative inline-flex items-center">
-                <ArrowUpDown className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[#556171]" />
-                <select
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as SortOption)}
-                  aria-label="Urutkan barang"
-                  className="h-10 cursor-pointer appearance-none rounded-xl border border-[#D7DCE5] bg-white pl-8 pr-7 text-xs font-semibold text-[#132232] transition hover:border-[#BFC7D4] focus:border-[#C81D25] focus:outline-none"
-                >
-                  <option value="default">Urutan Biasa</option>
-                  <option value="price_asc">Harga Paling Murah</option>
-                  <option value="price_desc">Harga Paling Mahal</option>
-                  <option value="name_asc">Nama A–Z</option>
-                </select>
-              </label>
-
-              <button
-                type="button"
-                onClick={handleManualRefresh}
-                disabled={refreshing || cooldownLeft > 0}
-                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#D7DCE5] bg-white px-3.5 text-xs font-semibold text-[#132232] transition hover:bg-[#EFF1F5] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0 tabular-nums"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                <span>
-                  {refreshing
-                    ? 'Memuat...'
-                    : cooldownLeft > 0
-                      ? `Muat Ulang (${cooldownLeft}d)`
-                      : 'Muat Ulang Harga'}
-                </span>
-              </button>
-            </div>
-          </div>
-
-          {/* Mobile search bar */}
-          <div className="mt-4 md:hidden">
-            <label className="relative block">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#647080]" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari produk sembako atau UMKM..."
-                className="h-11 w-full rounded-xl border border-[#D7DCE5] bg-white pl-10 pr-10 text-sm text-[#132232] placeholder:text-[#7B8694] focus:border-[var(--brand-primary)] focus:outline-none"
-              />
-              {searchQuery ? (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Hapus pencarian"
-                  className="absolute right-2.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-[#647080]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              ) : null}
-            </label>
-          </div>
-
-          {catalogNotice ? (
-            <div className="mt-4 rounded-xl border border-[#E7D8B1] bg-[#FCF8EC] px-4 py-2.5 text-xs font-medium text-[#6E530A]">
-              {catalogNotice}
-            </div>
-          ) : null}
-
-          {/* Horizontal product type filter buttons (Subsidi / Non-Subsidi / UMKM), wraps on desktop mice */}
-          <nav
-            aria-label="Filter jenis barang"
-            className="no-scrollbar touch-pan-x -mx-4 mt-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0 md:flex-wrap md:overflow-visible"
-          >
-            {typeCounts.map((entry) => {
-              const active = selectedType === entry.key;
-              return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  onClick={() => setSelectedType(entry.key)}
-                  style={
-                    active
-                      ? {backgroundColor: config.themeColor, borderColor: config.themeColor}
-                      : undefined
-                  }
-                  className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition whitespace-nowrap ${
-                    active
-                      ? 'text-white shadow-xs'
-                      : 'border-[#D7DCE5] bg-white text-[#132232] hover:border-[#BFC7D4]'
-                  }`}
-                >
-                  <span>{entry.label}</span>
-                  <span
-                    className={`tabular-nums text-[11px] font-medium ${
-                      active ? 'text-white/80' : 'text-[#7B8694]'
-                    }`}
-                  >
-                    {entry.count}
-                  </span>
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Horizontal scrollable category filter buttons on touch, wraps neatly on desktop Windows */}
-          <nav
-            aria-label="Filter kategori"
-            className="no-scrollbar touch-pan-x -mx-4 mt-2 flex items-center gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0 md:flex-wrap md:overflow-visible"
-          >
-            {categoryCounts.map(([cat, count]) => {
-              const active = selectedCategory === cat;
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setSelectedCategory(cat)}
-                  className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[11px] font-semibold transition whitespace-nowrap ${
-                    active
-                      ? 'border-[#132232] bg-[#132232] text-white'
-                      : 'border-[#E2E5EB] bg-white text-[#556171] hover:border-[#BFC7D4] hover:text-[#132232]'
-                  }`}
-                >
-                  <span>{cat}</span>
-                  <span
-                    className={`tabular-nums text-[10px] font-medium ${
-                      active ? 'text-white/75' : 'text-[#8994A2]'
-                    }`}
-                  >
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
-          </nav>
-
-          {searchQuery || selectedCategory !== ALL_CATEGORY || selectedType !== 'ALL' ? (
-            <div className="mt-3 flex items-center justify-between text-xs text-[#556171]">
-              <span className="tabular-nums">
-                Menampilkan {filteredProducts.length} produk
-                {selectedType !== 'ALL' ? ` (${getProductTypeLabel(selectedType)})` : ''}
-                {selectedCategory !== ALL_CATEGORY ? ` di ${selectedCategory}` : ''}
-                {searchQuery ? ` untuk “${searchQuery}”` : ''}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setSelectedType('ALL');
-                  setSelectedCategory(ALL_CATEGORY);
-                }}
-                className="font-semibold text-[#132232] underline underline-offset-2"
-              >
-                Reset
-              </button>
-            </div>
-          ) : null}
-
-          {/* Product Grid */}
-          {loading ? (
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-5 lg:grid-cols-4">
-              {Array.from({length: 8}).map((_, idx) => (
-                <div
-                  key={idx}
-                  className="overflow-hidden rounded-2xl border border-[#E2E5EB] bg-white"
-                >
-                  <div className="aspect-[4/3] animate-pulse bg-[#EAECEF]" />
-                  <div className="space-y-2 p-3 sm:p-4">
-                    <div className="h-3 w-16 animate-pulse rounded bg-[#EAECEF]" />
-                    <div className="h-4 w-full animate-pulse rounded bg-[#EAECEF]" />
-                    <div className="h-5 w-24 animate-pulse rounded bg-[#EAECEF]" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : filteredProducts.length === 0 ? (
-            <div className="mt-6 rounded-2xl border border-[#E2E5EB] bg-white px-6 py-12 text-center">
-              <p className="font-display text-base font-bold text-[#132232]">
-                {products.length === 0
-                  ? `Katalog ${config.storeName} masih kosong`
-                  : 'Produk tidak ditemukan'}
-              </p>
-              <p className="mx-auto mt-1.5 max-w-[46ch] text-sm text-[#556171]">
-                {products.length === 0
-                  ? 'Terhubung ke server toko, namun belum ada barang aktif yang diterbitkan (status bukan ARSIP).'
-                  : 'Coba kata kunci lain atau pilih kategori “Semua”.'}
-              </p>
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                {products.length === 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={handleManualRefresh}
-                      disabled={refreshing || cooldownLeft > 0}
-                      style={{backgroundColor: config.themeColor}}
-                      className="h-10 rounded-xl px-4 text-xs font-semibold text-white disabled:opacity-60"
-                    >
-                      {refreshing
-                        ? 'Memuat...'
-                        : cooldownLeft > 0
-                          ? `Muat Ulang (${cooldownLeft}d)`
-                          : 'Muat Ulang Katalog'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRawProducts(DEMO_PRODUCTS);
-                        setCatalogSource('demo');
-                        setCatalogNotice('Menampilkan contoh barang lokal untuk simulasi belanja.');
-                      }}
-                      className="h-10 rounded-xl border border-[#D7DCE5] bg-white px-4 text-xs font-semibold text-[#132232] hover:bg-[#F6F7F9]"
-                    >
-                      Lihat Contoh Produk (Uji Coba)
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSelectedType('ALL');
-                      setSelectedCategory(ALL_CATEGORY);
-                    }}
-                    style={{backgroundColor: config.themeColor}}
-                    className="h-10 rounded-xl px-4 text-xs font-semibold text-white"
-                  >
-                    Tampilkan Semua Produk
-                  </button>
                 )}
+                <span aria-hidden="true">·</span>
+                <span>{coopInfo.coopAddress}</span>
+              </p>
+
+              <h1 className="text-2xl font-extrabold leading-tight tracking-tight text-balance sm:text-4xl">
+                {coopInfo.coopName}
+              </h1>
+
+              <p className="max-w-xl text-sm leading-relaxed text-white/90 sm:text-base">
+                {coopInfo.coopTagline} Cek stok tersedia secara langsung, hitung ongkir Delivery Order, dan lanjutkan pesanan nyaman melalui WhatsApp.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => jumpToCatalog('Semua')}
+                  className="inline-flex h-11 items-center justify-center rounded-xl px-5 text-sm font-bold text-[#132232] transition hover:brightness-95 whitespace-nowrap"
+                  style={{backgroundColor: coopInfo.accentColor}}
+                >
+                  Belanja Sekarang
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void refreshCatalog()}
+                  disabled={isRefreshing}
+                  className="inline-flex h-11 items-center gap-2 rounded-xl border border-white/30 bg-white/10 px-4 text-sm font-semibold text-white backdrop-blur-xs transition hover:bg-white/20 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  Segarkan Stok
+                </button>
               </div>
             </div>
-          ) : (
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-5 lg:grid-cols-4">
-              {filteredProducts.map((product, index) => {
-                const isOut = product.stok_tersedia <= 0;
-                const inCart = getQtyInCart(product.id);
-                const maxInCart = !isOut && inCart >= product.stok_tersedia;
-                const fav = isFavorite(product.id);
 
-                return (
-                  <article
-                    key={product.id}
-                    className="group flex flex-col overflow-hidden rounded-2xl border border-[#E2E5EB] bg-white transition duration-200 hover:-translate-y-0.5 hover:shadow-md"
-                  >
-                    <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#EEF0F4]">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedProduct(product)}
-                        className="h-full w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px]"
-                      >
-                        <ProductMedia
-                          product={product}
-                          eager={index < 4}
-                          className={`${
-                            isOut ? 'opacity-55 grayscale-[35%]' : 'group-hover:scale-[1.03]'
-                          }`}
-                        />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleToggleFavorite(product.id)}
-                        aria-label={
-                          fav
-                            ? `Hapus ${product.nama} dari favorit`
-                            : `Simpan ${product.nama} ke favorit`
-                        }
-                        className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-full bg-white/90 text-[#3C4A5C] shadow-xs backdrop-blur-xs transition hover:bg-white active:scale-95"
-                      >
-                        <Heart
-                          className={`h-4 w-4 ${fav ? 'fill-[#C81D25] text-[#C81D25]' : ''}`}
-                        />
-                      </button>
-
-                      {isOut ? (
-                        <span className="pointer-events-none absolute bottom-2 left-2 rounded-lg bg-[#132232]/85 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-xs">
-                          Habis
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div className="flex flex-1 flex-col p-3 sm:p-4">
-                      <div className="flex items-center gap-1.5 text-[11.5px] text-[#556171]">
-                        <span
-                          style={
-                            product.jenis_barang === 'SUBSIDI'
-                              ? {color: '#1B5E20'}
-                              : product.jenis_barang === 'UMKM'
-                                ? {color: '#9A6700'}
-                                : undefined
-                          }
-                          className={`shrink-0 ${
-                            product.jenis_barang === 'SUBSIDI' || product.jenis_barang === 'UMKM'
-                              ? 'font-semibold'
-                              : ''
-                          }`}
-                        >
-                          {product.jenis_barang === 'SUBSIDI'
-                            ? 'Subsidi · Gratis antar'
-                            : product.jenis_barang === 'UMKM'
-                              ? 'Produk UMKM'
-                              : 'Umum'}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate">{product.satuan}</span>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setSelectedProduct(product)}
-                        className="mt-1 line-clamp-2 min-h-[2.45rem] text-left font-display text-[13.5px] font-bold leading-snug text-[#132232] hover:underline sm:text-[15px]"
-                      >
-                        {product.nama}
-                      </button>
-
-                      <div className="mt-auto pt-3">
-                        <div className="flex items-baseline justify-between gap-2">
-                          <p
-                            className="truncate font-display text-[15px] font-bold tabular-nums sm:text-base"
-                            style={{color: isOut ? '#7B8694' : config.themeColor}}
-                          >
-                            {formatRupiah(product.harga)}
-                          </p>
-                          <p
-                            className={`shrink-0 text-[11.5px] font-medium tabular-nums ${
-                              isOut
-                                ? 'text-[#B3261E]'
-                                : product.stok_tersedia <= 5
-                                  ? 'text-[#9A6700]'
-                                  : 'text-[#556171]'
-                            }`}
-                          >
-                            {isOut ? 'Habis' : `Sisa ${product.stok_tersedia}`}
-                          </p>
-                        </div>
-
-                        <div className="mt-2.5">
-                          {isOut ? (
-                            <button
-                              type="button"
-                              disabled
-                              className="flex h-10 w-full items-center justify-center rounded-xl bg-[#EEF0F4] text-xs font-semibold text-[#8994A2]"
-                            >
-                              Stok Habis
-                            </button>
-                          ) : inCart > 0 ? (
-                            <div
-                              className="flex h-10 w-full items-center justify-between rounded-xl border px-1"
-                              style={{
-                                borderColor: config.themeColor,
-                                backgroundColor: '#FDF5F5',
-                              }}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => handleUpdateQty(product.id, inCart - 1)}
-                                aria-label={`Kurangi ${product.nama}`}
-                                className="flex h-8 w-9 shrink-0 items-center justify-center rounded-lg text-[#132232] transition hover:bg-white active:scale-95"
-                              >
-                                <Minus className="h-4 w-4" />
-                              </button>
-                              <span
-                                className="truncate px-1 text-xs font-bold tabular-nums"
-                                style={{color: config.themeColor}}
-                              >
-                                {inCart} dipesan
-                              </span>
-                              <button
-                                type="button"
-                                disabled={maxInCart}
-                                onClick={() => handleUpdateQty(product.id, inCart + 1)}
-                                aria-label={`Tambah ${product.nama}`}
-                                className="flex h-8 w-9 shrink-0 items-center justify-center rounded-lg text-[#132232] transition hover:bg-white active:scale-95 disabled:opacity-35"
-                              >
-                                <Plus className="h-4 w-4" />
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleAddToCart(product, 1)}
-                              style={{backgroundColor: config.themeColor}}
-                              className="flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-xs font-bold text-white transition hover:opacity-95 active:scale-[0.98]"
-                            >
-                              <Plus className="h-4 w-4" strokeWidth={2.5} />
-                              <span>Pesan</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
+            <p className="max-w-xs text-xs leading-relaxed text-white/80">
+              Perantara pesanan & kalkulator ongkir. Transaksi resmi, pemotongan stok gudang, & Kas Retail tetap diproses di POS KDKMP Desa Gintangan.
+            </p>
+          </div>
         </section>
 
-        {/* Clean "Cara Pesan & Peran" Editorial Strip */}
+        {/* Simple 3-step guide for first-time / village buyers */}
         <section
-          id="cara-pesan"
-          className="mt-14 scroll-mt-20 border-t border-[#E2E5EB] pt-10"
+          aria-label="Cara belanja mudah"
+          className="grid grid-cols-1 gap-3 border-b border-[#E2E5EB] pb-5 sm:grid-cols-3 sm:gap-6"
         >
-          <div className="max-w-lg">
-            <h2 className="font-display text-lg font-bold text-[#132232] sm:text-xl">
-              Cara Memesan
-            </h2>
-            <p className="mt-1 text-sm text-[#556171]">
-              Bisa langsung belanja sebagai Pembeli, atau daftar gratis sebagai User untuk menyimpan
-              favorit &amp; riwayat pesanan.
+          <div className="flex items-start gap-3">
+            <span
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+              style={{backgroundColor: coopInfo.themeColor}}
+            >
+              1
+            </span>
+            <div>
+              <p className="text-sm font-bold text-[#132232]">Pilih Barang</p>
+              <p className="text-xs leading-relaxed text-[#556171]">
+                Ketuk tombol <strong>Tambah</strong> pada barang yang ingin dibeli.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-start gap-3">
+            <span
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+              style={{backgroundColor: coopInfo.themeColor}}
+            >
+              2
+            </span>
+            <div>
+              <p className="text-sm font-bold text-[#132232]">Isi Alamat via GPS</p>
+              <p className="text-xs leading-relaxed text-[#556171]">
+                Buka <strong>Keranjang</strong>, tekan <strong>GPS</strong> agar alamat & ongkir otomatis terisi.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-start gap-3">
+            <span
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+              style={{backgroundColor: coopInfo.themeColor}}
+            >
+              3
+            </span>
+            <div>
+              <p className="text-sm font-bold text-[#132232]">Kirim ke WhatsApp</p>
+              <p className="text-xs leading-relaxed text-[#556171]">
+                Tunggu balasan admin untuk konfirmasi stok & total sebelum bayar.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* Quiet access & convenience row */}
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-[#E2E5EB] pb-4 text-xs text-[#4A5665] sm:text-sm">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+            <span>Stok tersedia terhubung otomatis</span>
+            <span aria-hidden="true" className="hidden text-[#CBD2DC] sm:inline">·</span>
+            <span>Estimasi ongkir transparan</span>
+            <span aria-hidden="true" className="hidden text-[#CBD2DC] sm:inline">·</span>
+            <span>Konfirmasi ramah via WhatsApp</span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => openAccessModal()}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#132232] underline decoration-[#CBD2DC] underline-offset-4 transition hover:decoration-[#1B5E20] whitespace-nowrap"
+          >
+            {isAdmin ? (
+              <ShieldCheck className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+            ) : role === 'user' ? (
+              <UserCheck className="h-4 w-4 text-[#1B5E20]" aria-hidden="true" />
+            ) : (
+              <Lock className="h-3.5 w-3.5 text-[#647080]" aria-hidden="true" />
+            )}
+            <span>
+              {isAdmin
+                ? 'Mode Admin Aktif'
+                : role === 'user'
+                  ? `Halo, ${roleShortLabel}`
+                  : 'Masuk User / Admin'}
+            </span>
+          </button>
+        </div>
+
+        {/* Admin-only quick management bar */}
+        {isAdmin && (
+          <section
+            aria-label="Aksi cepat Admin"
+            className="flex flex-col justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 sm:flex-row sm:items-center"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-950 sm:text-sm">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+              <span>Akses Admin aktif — Data User, pengaturan, & foto produk khusus Admin.</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={requestOpenUsersManager}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-[#132232] ring-1 ring-emerald-200 transition hover:bg-emerald-100/50 whitespace-nowrap"
+              >
+                <Users className="h-3.5 w-3.5" style={{color: coopInfo.themeColor}} aria-hidden="true" />
+                Data User ({usersDirectory.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => requestOpenImageManager()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-[#132232] ring-1 ring-emerald-200 transition hover:bg-emerald-100/50 whitespace-nowrap"
+              >
+                <ImageIcon className="h-3.5 w-3.5" style={{color: coopInfo.themeColor}} aria-hidden="true" />
+                Kelola Gambar Produk
+              </button>
+              <button
+                type="button"
+                onClick={requestOpenSettings}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-[#132232] ring-1 ring-emerald-200 transition hover:bg-emerald-100/50 whitespace-nowrap"
+              >
+                <Settings className="h-3.5 w-3.5" style={{color: coopInfo.themeColor}} aria-hidden="true" />
+                Pengaturan Ongkir & WA
+              </button>
+              <button
+                type="button"
+                onClick={handleAdminLock}
+                className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100/70 whitespace-nowrap"
+              >
+                Kunci Admin
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* Cart adjusted toast when drawer is closed */}
+        {!cartOpen && stockAlerts.length > 0 && (
+          <div
+            role="status"
+            className="flex items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 sm:text-sm"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <span>{stockAlerts[0]}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStockAlerts([])}
+              className="shrink-0 font-bold underline underline-offset-2"
+            >
+              OK
+            </button>
+          </div>
+        )}
+
+        {/* Storefront catalog */}
+        <CatalogSection
+          products={products}
+          cart={cart}
+          favorites={favorites}
+          imageOverrides={imageOverrides}
+          isAdmin={isAdmin}
+          activeCategory={activeCategory}
+          onlyReady={onlyReady}
+          isLoading={isLoadingCatalog}
+          warning={catalogWarning}
+          themeColor={coopInfo.themeColor}
+          accentColor={coopInfo.accentColor}
+          onCategoryChange={setActiveCategory}
+          onOnlyReadyChange={setOnlyReady}
+          onAdd={handleAddToCart}
+          onUpdateQty={handleUpdateCartQty}
+          onToggleFavorite={handleToggleFavorite}
+          onSelectProduct={(prod) => setDetailProduct(prod)}
+          onEditImage={(id) => requestOpenImageManager(id)}
+          onRefresh={() => void refreshCatalog()}
+        />
+      </main>
+
+      {/* Clean Footer */}
+      <footer className="border-t border-[#E2E5EB] bg-white pb-24 pt-8 sm:pb-10 print:hidden">
+        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 text-center sm:flex-row sm:px-6 sm:text-left">
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-[#132232]">{coopInfo.coopName}</p>
+            <p className="max-w-lg text-xs text-[#556171]">
+              Etalase stok tersedia & perantara pesanan WhatsApp. Pembayaran resmi, pemotongan stok gudang, dan pencatatan Kas Retail diproses di POS KDKMP Desa Gintangan.
             </p>
           </div>
 
-          <div className="mt-6 grid grid-cols-1 gap-6 md:grid-cols-3 md:gap-8">
-            <div className="border-t border-[#E2E5EB] pt-4">
-              <p
-                className="font-display text-sm font-bold tabular-nums"
-                style={{color: config.themeColor}}
-              >
-                01. Tekan tombol Pesan
-              </p>
-              <p className="mt-1.5 text-sm leading-relaxed text-[#475466]">
-                Pilih barang kebutuhan sehari-hari, lalu atur jumlahnya pakai tombol tambah (+) atau
-                kurang (−).
-              </p>
-            </div>
-            <div className="border-t border-[#E2E5EB] pt-4">
-              <p
-                className="font-display text-sm font-bold tabular-nums"
-                style={{color: config.themeColor}}
-              >
-                02. Tulis nama &amp; cek ongkir
-              </p>
-              <p className="mt-1.5 text-sm leading-relaxed text-[#475466] tabular-nums">
-                Khusus barang <strong>Subsidi</strong> gratis ongkir antar tanpa minimal belanja.{' '}
-                <strong>Non-Subsidi &amp; UMKM</strong> antar minimal{' '}
-                {formatRupiah(config.minDeliveryAmount)} (ongkir sesuai jarak). Pesanan campuran
-                mengikuti aturan Non-Subsidi &amp; UMKM.
-              </p>
-            </div>
-            <div className="border-t border-[#E2E5EB] pt-4">
-              <p
-                className="font-display text-sm font-bold tabular-nums"
-                style={{color: config.themeColor}}
-              >
-                03. Teruskan lewat WhatsApp
-              </p>
-              <p className="mt-1.5 text-sm leading-relaxed text-[#475466]">
-                Ringkasan pesanan &amp; peta rumah diteruskan ke WhatsApp admin. Verifikasi stok,
-                pembayaran, dan transaksi sebenarnya diproses melalui aplikasi{' '}
-                <strong>KDKMP Desa Gintangan</strong>.
-              </p>
-            </div>
-          </div>
-        </section>
-      </main>
-
-      {/* Quiet, clean footer with Merah Putih crest */}
-      <footer className="border-t border-[#E2E5EB] bg-white">
-        <div
-          className={`mx-auto flex max-w-6xl flex-col gap-4 px-4 py-6 sm:flex-row sm:items-center sm:justify-between sm:px-6 ${
-            cartCount > 0 ? 'pb-24 md:pb-6' : ''
-          }`}
-        >
-          <div className="flex min-w-0 items-center gap-3">
-            <StoreLogo config={config} size="sm" />
-            <div className="min-w-0">
-              <p className="font-display text-sm font-bold text-[#132232]">{config.storeName}</p>
-              <p className="mt-0.5 truncate text-xs text-[#556171]">{config.coopAddress}</p>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-4">
-            <PWAInstallButton themeColor={config.themeColor} />
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <PWAInstallButton themeColor={coopInfo.themeColor} />
             <button
               type="button"
-              onClick={() => requireAdminFor('panel')}
-              className="text-xs font-medium text-[#5D675E] underline-offset-4 transition hover:text-[#141915] hover:underline whitespace-nowrap"
+              onClick={requestOpenSettings}
+              aria-label="Pengaturan Ongkir & WA (Khusus Admin)"
+              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#D7DCE5] bg-white px-4 text-xs font-semibold text-[#2D3B4D] transition hover:bg-slate-50 whitespace-nowrap"
             >
-              Panel Admin
+              {isAdmin ? (
+                <Settings className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Lock className="h-3.5 w-3.5 text-[#647080]" aria-hidden="true" />
+              )}
+              <span>{isAdmin ? 'Pengaturan Ongkir & WA' : 'Pengaturan (Admin)'}</span>
             </button>
-            {roleSession.role === 'admin' ? (
-              <button
-                type="button"
-                onClick={() => setSetupOpen(true)}
-                className="text-xs font-medium text-[#5D675E] underline-offset-4 transition hover:text-[#141915] hover:underline whitespace-nowrap"
-              >
-                Pengaturan Toko
-              </button>
-            ) : null}
           </div>
         </div>
       </footer>
 
-      {/* Floating mobile thumb-zone cart bar */}
-      {cartCount > 0 && !cartOpen ? (
-        <div className="pb-safe fixed bottom-0 left-0 right-0 z-30 px-4 pt-2 md:hidden">
+      {/* Mobile sticky thumb navigation + optional compact cart trigger */}
+      <div className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-[#E2E5EB] bg-white/95 backdrop-blur-sm md:hidden print:hidden">
+        {totalCartItems > 0 && !cartOpen && !activeOrder && (
+          <div className="border-b border-[#EEF1F5] px-3 py-2">
+            <button
+              type="button"
+              onClick={() => setCartOpen(true)}
+              className="flex w-full items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-left text-white shadow-xs"
+              style={{backgroundColor: coopInfo.themeColor}}
+            >
+              <span className="truncate text-xs font-semibold">
+                {totalCartItems} barang · <span className="tabular-nums">{formatRp(cartSubtotal)}</span>
+              </span>
+              <span className="shrink-0 text-xs font-bold whitespace-nowrap">
+                Lihat Keranjang & Ongkir
+              </span>
+            </button>
+          </div>
+        )}
+
+        <nav
+          aria-label="Navigasi bawah mobile"
+          className="grid grid-cols-4 px-2 py-1.5 text-[11px] font-medium text-[#556171]"
+        >
           <button
             type="button"
-            onClick={() => setCartOpen(true)}
-            style={{backgroundColor: config.themeColor}}
-            className="flex h-12 w-full items-center justify-between gap-3 rounded-2xl px-4 text-sm font-semibold text-white shadow-lg transition active:scale-[0.99]"
+            onClick={() => jumpToCatalog('Semua')}
+            className={`flex flex-col items-center justify-center gap-0.5 rounded-lg py-1 ${
+              activeCategory !== 'Favorit' ? 'font-semibold text-[#132232]' : ''
+            }`}
           >
-            <span className="flex items-center gap-2 tabular-nums">
-              <ShoppingBag className="h-4 w-4 shrink-0" />
-              <span>{cartCount} Barang · Pesan Sekarang</span>
-            </span>
-            <span className="flex items-center gap-1.5 font-display font-bold tabular-nums">
-              <span>{formatRupiah(cartSubtotal)}</span>
-              <ArrowRight className="h-4 w-4" />
-            </span>
+            <Store className="h-4 w-4" aria-hidden="true" />
+            <span>Katalog</span>
           </button>
-        </div>
-      ) : null}
+          <button
+            type="button"
+            onClick={() => jumpToCatalog('Favorit')}
+            className={`flex flex-col items-center justify-center gap-0.5 rounded-lg py-1 ${
+              activeCategory === 'Favorit' ? 'font-semibold text-[#132232]' : ''
+            }`}
+          >
+            <Heart className="h-4 w-4" aria-hidden="true" />
+            <span>Favorit{favorites.length > 0 ? ` (${favorites.length})` : ''}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            className="flex flex-col items-center justify-center gap-0.5 rounded-lg py-1"
+          >
+            <Clock className="h-4 w-4" aria-hidden="true" />
+            <span>Pesanan</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openAccessModal()}
+            className="flex flex-col items-center justify-center gap-0.5 rounded-lg py-1"
+          >
+            {isAdmin ? (
+              <ShieldCheck className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+            ) : (
+              <UserCheck className="h-4 w-4" aria-hidden="true" />
+            )}
+            <span className="truncate max-w-full px-1">{roleShortLabel}</span>
+          </button>
+        </nav>
+      </div>
 
-      {toast ? (
-        <div
-          role="status"
-          className={`fixed left-1/2 z-40 -translate-x-1/2 rounded-xl bg-[#141915] px-4 py-2.5 text-xs font-medium text-white shadow-lg whitespace-nowrap ${
-            cartCount > 0 ? 'bottom-20 md:bottom-6' : 'bottom-6'
-          }`}
-        >
-          {toast}
-        </div>
-      ) : null}
+      {/* Drawers & Modals */}
+      <CartDrawer
+        open={cartOpen}
+        cart={cart}
+        draft={draft}
+        settings={effectiveSettings}
+        themeColor={coopInfo.themeColor}
+        accentColor={coopInfo.accentColor}
+        stockAlerts={stockAlerts}
+        isSubmitting={isSubmittingOrder}
+        submitError={submitError}
+        onClose={() => setCartOpen(false)}
+        onUpdateQty={handleUpdateCartQty}
+        onRemoveItem={handleRemoveCartItem}
+        onRestoreItem={handleRestoreCartItem}
+        onClearAlerts={() => setStockAlerts([])}
+        onDraftChange={handleDraftChange}
+        onSubmit={(payload) => void handleSubmitCheckout(payload)}
+      />
+
+      <ProductDetailModal
+        product={detailProduct}
+        qtyInCart={detailQty}
+        isFavorite={detailProduct ? favorites.includes(detailProduct.id) : false}
+        isAdmin={isAdmin}
+        imageOverrides={imageOverrides}
+        themeColor={coopInfo.themeColor}
+        onClose={() => setDetailProduct(null)}
+        onAdd={handleAddToCart}
+        onUpdateQty={handleUpdateCartQty}
+        onToggleFavorite={handleToggleFavorite}
+        onEditImage={(id) => requestOpenImageManager(id)}
+      />
+
+      <OrderSummaryModal
+        order={activeOrder}
+        coopName={coopInfo.coopName}
+        paymentInfo={effectiveSettings.paymentInfo}
+        themeColor={coopInfo.themeColor}
+        accentColor={coopInfo.accentColor}
+        isAdmin={isAdmin}
+        isRetrying={isRetryingOrder}
+        retryMessage={retryMessage}
+        onRetryServer={() => void handleRetryServerSubmit()}
+        onOpenSettings={requestOpenSettings}
+        onClose={() => {
+          setActiveOrder(null);
+          setRetryMessage(null);
+        }}
+      />
+
+      <OrderHistoryDrawer
+        open={historyOpen}
+        orders={orders}
+        adminWaNumber={effectiveSettings.adminWaNumber}
+        themeColor={coopInfo.themeColor}
+        onClose={() => setHistoryOpen(false)}
+        onViewOrder={(ord) => {
+          setHistoryOpen(false);
+          setActiveOrder(ord);
+        }}
+        onReorder={handleReorder}
+      />
+
+      <AccessModal
+        open={accessOpen}
+        initialTab={accessInitialTab}
+        role={role}
+        userProfile={userProfile}
+        themeColor={coopInfo.themeColor}
+        accentColor={coopInfo.accentColor}
+        notice={accessNotice}
+        onClose={() => {
+          setAccessOpen(false);
+          setAccessNotice(null);
+        }}
+        onSelectBuyer={handleSelectBuyer}
+        onSaveUser={handleSaveUser}
+        onClearUser={handleClearUser}
+        onAdminUnlocked={handleAdminUnlocked}
+        onAdminLock={handleAdminLock}
+        onOpenSettings={requestOpenSettings}
+        onOpenImageManager={() => requestOpenImageManager()}
+        onOpenUsersManager={requestOpenUsersManager}
+        usersCount={isAdmin ? usersDirectory.length : undefined}
+      />
+
+      <AdminUsersModal
+        open={usersModalOpen && isAdmin}
+        isAdmin={isAdmin}
+        users={usersDirectory}
+        themeColor={coopInfo.themeColor}
+        onClose={() => setUsersModalOpen(false)}
+        onSyncOne={handleSyncUserOne}
+        onSyncAll={handleSyncAllUsers}
+        onDeleteUser={handleDeleteDirectoryUser}
+      />
+
+      <ProductImageManagerModal
+        open={imageManagerOpen && isAdmin}
+        products={products}
+        settings={effectiveSettings}
+        imageOverrides={imageOverrides}
+        initialProductId={imageManagerProductId}
+        themeColor={coopInfo.themeColor}
+        onClose={() => setImageManagerOpen(false)}
+        onSetOverride={handleSetImageOverride}
+        onRemoveOverride={handleRemoveImageOverride}
+        onClearAllOverrides={handleClearAllImageOverrides}
+      />
+
+      <MartSettingsModal
+        open={settingsOpen && isAdmin}
+        isAdmin={isAdmin}
+        settings={settings}
+        themeColor={coopInfo.themeColor}
+        onClose={() => setSettingsOpen(false)}
+        onSave={handleSaveSettings}
+        onReset={handleResetSettings}
+      />
 
       <OfflineIndicator />
-
-      <ProductDetailDrawer
-        product={selectedProduct}
-        qtyInCart={selectedProduct ? getQtyInCart(selectedProduct.id) : 0}
-        themeColor={config.themeColor}
-        minDeliveryAmount={config.minDeliveryAmount}
-        isFavorite={selectedProduct ? isFavorite(selectedProduct.id) : false}
-        onToggleFavorite={handleToggleFavorite}
-        onClose={() => setSelectedProduct(null)}
-        onAddToCart={handleAddToCart}
-      />
-
-      <CartDrawer
-        isOpen={cartOpen}
-        items={cart}
-        config={config}
-        activeMember={activeMember}
-        isAdmin={roleSession.role === 'admin'}
-        onClose={() => setCartOpen(false)}
-        onUpdateQty={handleUpdateQty}
-        onRemoveItem={handleRemoveItem}
-        onClearCart={handleClearCart}
-        onOpenSetup={() => requireAdminFor('setup')}
-        onOrderPlaced={handleOrderPlaced}
-        onOrderLocationUpdated={handleOrderLocationUpdated}
-        onOrderCompleted={() => {
-          clearCatalogCache(config.tenantId);
-          void loadCatalog(config, true);
-        }}
-      />
-
-      <AccountModal
-        isOpen={accountModalOpen}
-        initialTab={accountInitialTab}
-        config={config}
-        reasonMessage={accountReason}
-        onClose={() => {
-          setAccountModalOpen(false);
-          setAccountReason('');
-          if (window.location.hash === '#admin') {
-            window.history.replaceState(null, '', window.location.pathname + window.location.search);
-          }
-        }}
-        onMemberAuthenticated={handleMemberAuthenticated}
-        onAdminAuthenticated={handleAdminAuthenticated}
-        onContinueAsGuest={handleLogoutToGuest}
-      />
-
-      <UserPanelDrawer
-        isOpen={userPanelOpen}
-        member={activeMember}
-        orders={orders}
-        products={products}
-        config={config}
-        onClose={() => setUserPanelOpen(false)}
-        onUpdateProfile={handleUpdateMemberProfile}
-        onToggleFavorite={handleToggleFavorite}
-        onAddToCart={handleAddToCart}
-        onReorder={handleReorder}
-        onLogout={handleLogoutToGuest}
-      />
-
-      <AdminPanelDrawer
-        isOpen={adminPanelOpen}
-        config={config}
-        products={products}
-        orders={orders}
-        memberCount={members.length}
-        hasOverrides={hasOverrides}
-        onClose={() => {
-          setAdminPanelOpen(false);
-          if (window.location.hash === '#admin') {
-            window.history.replaceState(null, '', window.location.pathname + window.location.search);
-          }
-        }}
-        onUpdateOrderStatus={handleUpdateOrderStatus}
-        onPatchProduct={handlePatchProduct}
-        onAddProduct={handleAddProduct}
-        onDeleteProduct={handleDeleteProduct}
-        onResetOverrides={handleResetOverrides}
-        onOpenSetup={() => setSetupOpen(true)}
-        onLogout={handleLogoutToGuest}
-      />
-
-      <SetupModal
-        isOpen={setupOpen && roleSession.role === 'admin'}
-        config={config}
-        onClose={() => {
-          setSetupOpen(false);
-          if (window.location.hash === '#setup') {
-            window.history.replaceState(null, '', window.location.pathname + window.location.search);
-          } else if (window.location.pathname === '/setup') {
-            window.history.replaceState(null, '', '/');
-          }
-        }}
-        onSave={handleSaveConfig}
-        onReset={handleResetConfig}
-      />
     </div>
   );
 }
