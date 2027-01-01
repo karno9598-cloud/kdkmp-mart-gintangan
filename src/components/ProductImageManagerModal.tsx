@@ -443,7 +443,7 @@ export function ProductImageManagerModal({
                 )}
 
                 <p className="text-[11px] leading-relaxed text-[#647080]">
-                  Foto yang diunggah akan otomatis diperkecil dan dikompres agar etalase tetap ringan dibuka di HP. Penyimpanan dilakukan lokal di browser ini tanpa mengubah database utama KDKMP Desa Gintangan.
+                  Foto yang diunggah otomatis dikompres (maks. ~45 KB) agar ringan dan muat di sel Google Sheets. Perubahan langsung disinkronkan ke semua HP pembeli saat <code className="font-mono">updateImages</code>/<code className="font-mono">getImages</code> aktif di <code className="font-mono">Code.gs</code> atau server pusat, tanpa mengubah tabel stok &amp; transaksi utama.
                 </p>
               </div>
             )}

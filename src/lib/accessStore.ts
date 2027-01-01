@@ -481,8 +481,8 @@ export function writeProductImageOverrides(overrides: Record<string, string>): b
  */
 export function compressImageFileToDataUrl(
   file: File,
-  maxWidth = 640,
-  quality = 0.78
+  maxWidth = 480,
+  quality = 0.74
 ): Promise<{ok: boolean; dataUrl?: string; message?: string}> {
   return new Promise((resolve) => {
     if (!file.type.startsWith('image/')) {
@@ -501,29 +501,38 @@ export function compressImageFileToDataUrl(
       const img = new Image();
       img.onerror = () => resolve({ok: false, message: 'File gambar tidak dapat diproses.'});
       img.onload = () => {
-        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
-        const targetW = Math.max(1, Math.round(img.width * scale));
-        const targetH = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
+        const renderAt = (wLimit: number, q: number): string | null => {
+          const scale = img.width > wLimit ? wLimit / img.width : 1;
+          const targetW = Math.max(1, Math.round(img.width * scale));
+          const targetH = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, targetW, targetH);
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          return canvas.toDataURL('image/jpeg', q);
+        };
+
+        let dataUrl = renderAt(maxWidth, quality);
+        if (!dataUrl) {
           resolve({ok: false, message: 'Browser tidak mendukung pemrosesan gambar.'});
           return;
         }
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, targetW, targetH);
-        ctx.drawImage(img, 0, 0, targetW, targetH);
-
-        let dataUrl = canvas.toDataURL('image/jpeg', quality);
-        if (dataUrl.length > 420_000) {
-          dataUrl = canvas.toDataURL('image/jpeg', 0.6);
+        // Keep <= 45,000 chars so it safely fits in a single Google Sheets cell (limit 50,000 chars)
+        if (dataUrl.length > 45_000) {
+          dataUrl = renderAt(400, 0.58) || dataUrl;
         }
-        if (dataUrl.length > 450_000) {
+        if (dataUrl.length > 45_000) {
+          dataUrl = renderAt(320, 0.48) || dataUrl;
+        }
+        if (dataUrl.length > 48_000) {
           resolve({
             ok: false,
-            message: 'Gambar masih terlalu besar setelah dikompres. Gunakan foto lebih ringan atau tempel URL https://.',
+            message:
+              'Gambar masih terlalu besar setelah dikompres. Gunakan foto lebih kecil atau tempel URL https://.',
           });
           return;
         }

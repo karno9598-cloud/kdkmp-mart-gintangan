@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Clock,
   Heart,
   Image as ImageIcon,
@@ -12,6 +13,7 @@ import {
   Store,
   UserCheck,
   Users,
+  X,
 } from 'lucide-react';
 import {AccessModal} from './components/AccessModal';
 import {AdminUsersModal} from './components/AdminUsersModal';
@@ -60,6 +62,7 @@ import {
   buildWhatsappOrderMessage,
   fetchCatalogLive,
   fetchCoopInfo,
+  fetchRemoteImageOverrides,
   prependOrderHistory,
   readBuyerDraft,
   readCachedCatalog,
@@ -67,6 +70,7 @@ import {
   readOrderHistory,
   readStoredCart,
   saveImageOverridesToCentralDb,
+  saveSettingsToCentralDb,
   submitOrderToBridge,
   writeBuyerDraft,
   writeStoredCart,
@@ -83,37 +87,30 @@ type LiveSyncState = 'live' | 'updating' | 'saved';
 
 const BACKOFF_STEPS_MS = [3_000, 6_000, 12_000, 30_000];
 
+const LIVE_CONFIG_POLL_MS = 15_000;
+
+function areImageMapsEqual(
+  a: Record<string, string>,
+  b: Record<string, string>
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 export default function App() {
   const [settings, setSettings] = useState<MartSettings>(
     () => applyAutoConnectQueryParams().settings
   );
   const [coopInfo, setCoopInfo] = useState<CoopPublicInfo>(() => readCachedCoopInfo());
 
-  // Fill WA number & cooperative coordinates from public server info if not locally overridden
-  const effectiveSettings = useMemo<MartSettings>(() => {
-    const mergedWa = settings.adminWaNumber || coopInfo.adminWaNumber || '';
-    const mergedLat = settings.delivery.coopLat ?? coopInfo.coopLat ?? null;
-    const mergedLng = settings.delivery.coopLng ?? coopInfo.coopLng ?? null;
-    if (
-      mergedWa === settings.adminWaNumber &&
-      mergedLat === settings.delivery.coopLat &&
-      mergedLng === settings.delivery.coopLng
-    ) {
-      return settings;
-    }
-    return {
-      ...settings,
-      adminWaNumber: mergedWa,
-      delivery: {
-        ...settings.delivery,
-        coopLat: mergedLat,
-        coopLng: mergedLng,
-      },
-    };
-  }, [settings, coopInfo.adminWaNumber, coopInfo.coopLat, coopInfo.coopLng]);
-
   // Role & access state (Pembeli / User / Admin)
   const [role, setRole] = useState<AccessRole>(() => readInitialRole());
+  const isAdmin = role === 'admin';
   const [userProfile, setUserProfile] = useState<UserProfile | null>(() => readUserProfile());
   const [usersDirectory, setUsersDirectory] = useState<RegisteredUserRecord[]>(() =>
     readUsersDirectory()
@@ -122,6 +119,58 @@ export default function App() {
   const [imageOverrides, setImageOverrides] = useState<Record<string, string>>(() =>
     readProductImageOverrides()
   );
+
+  const pendingLocalSettingsRef = useRef(false);
+  const pendingLocalImagesRef = useRef(false);
+
+  // Merge live central settings (WA number, coop coords, delivery tariffs, payment info)
+  const effectiveSettings = useMemo<MartSettings>(() => {
+    const preferRemote =
+      !pendingLocalSettingsRef.current && (!isAdmin || Boolean(coopInfo.settingsUpdatedAt));
+
+    if (!preferRemote) {
+      const mergedWa = settings.adminWaNumber || coopInfo.adminWaNumber || '';
+      const mergedLat = settings.delivery.coopLat ?? coopInfo.coopLat ?? null;
+      const mergedLng = settings.delivery.coopLng ?? coopInfo.coopLng ?? null;
+      return {
+        ...settings,
+        adminWaNumber: mergedWa,
+        delivery: {
+          ...settings.delivery,
+          coopLat: mergedLat,
+          coopLng: mergedLng,
+        },
+      };
+    }
+
+    const hasRemoteSnapshot = Boolean(coopInfo.settingsUpdatedAt);
+    const mergedWa = coopInfo.adminWaNumber || settings.adminWaNumber || '';
+    const mergedLat = hasRemoteSnapshot
+      ? coopInfo.coopLat ?? null
+      : coopInfo.coopLat ?? settings.delivery.coopLat ?? null;
+    const mergedLng = hasRemoteSnapshot
+      ? coopInfo.coopLng ?? null
+      : coopInfo.coopLng ?? settings.delivery.coopLng ?? null;
+
+    const mergedDelivery = {
+      ...settings.delivery,
+      ...(coopInfo.delivery || {}),
+      coopLat: mergedLat,
+      coopLng: mergedLng,
+    };
+
+    const mergedPayment =
+      coopInfo.paymentInfo && coopInfo.paymentInfo.length > 0
+        ? coopInfo.paymentInfo
+        : settings.paymentInfo;
+
+    return {
+      ...settings,
+      adminWaNumber: mergedWa,
+      delivery: mergedDelivery,
+      paymentInfo: mergedPayment,
+    };
+  }, [settings, coopInfo, isAdmin]);
 
   const initialCache = useMemo(() => readCachedCatalog(), []);
   const [products, setProducts] = useState<MartProduct[]>(() => initialCache?.items ?? []);
@@ -164,13 +213,16 @@ export default function App() {
   const [isRetryingOrder, setIsRetryingOrder] = useState(false);
   const [retryMessage, setRetryMessage] = useState<string | null>(null);
   const [lastSubmittedItems, setLastSubmittedItems] = useState<CartEntry[] | null>(null);
+  const [adminSyncBanner, setAdminSyncBanner] = useState<{
+    kind: 'success' | 'warning';
+    text: string;
+  } | null>(null);
 
   const sseConnectedRef = useRef(false);
   const refreshInFlightRef = useRef(false);
+  const configSyncInFlightRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
   const submitLockRef = useRef(false);
-
-  const isAdmin = role === 'admin';
 
   // Sync theme variables, document title, and theme-color meta tag
   useEffect(() => {
@@ -283,6 +335,36 @@ export default function App() {
     });
   }, [products]);
 
+  const syncRemoteConfigAndImages = useCallback(async () => {
+    if (configSyncInFlightRef.current) return;
+    configSyncInFlightRef.current = true;
+    try {
+      const [infoRes, imagesRes] = await Promise.allSettled([
+        fetchCoopInfo(settings),
+        fetchRemoteImageOverrides(settings),
+      ]);
+
+      if (infoRes.status === 'fulfilled' && infoRes.value) {
+        if (!isAdmin || !pendingLocalSettingsRef.current) {
+          setCoopInfo(infoRes.value);
+        }
+      }
+
+      if (imagesRes.status === 'fulfilled' && imagesRes.value !== null) {
+        const remoteMap = imagesRes.value;
+        if (!isAdmin || !pendingLocalImagesRef.current) {
+          setImageOverrides((prev) => {
+            if (areImageMapsEqual(prev, remoteMap)) return prev;
+            writeProductImageOverrides(remoteMap);
+            return remoteMap;
+          });
+        }
+      }
+    } finally {
+      configSyncInFlightRef.current = false;
+    }
+  }, [settings, isAdmin]);
+
   const refreshCatalog = useCallback(
     async (opts?: {silent?: boolean}) => {
       if (refreshInFlightRef.current) return;
@@ -290,18 +372,24 @@ export default function App() {
       if (!opts?.silent) setIsRefreshing(true);
 
       try {
-        const result = await fetchCatalogLive(settings);
-        setProducts(result.items);
-        setDataSource(result.source);
-        setLastFetchedAt(result.fetchedAt);
-        setCatalogWarning(result.warning || null);
+        const [catalogOutcome] = await Promise.allSettled([
+          fetchCatalogLive(settings),
+          syncRemoteConfigAndImages(),
+        ]);
+        if (catalogOutcome.status === 'fulfilled') {
+          const result = catalogOutcome.value;
+          setProducts(result.items);
+          setDataSource(result.source);
+          setLastFetchedAt(result.fetchedAt);
+          setCatalogWarning(result.warning || null);
+        }
       } finally {
         refreshInFlightRef.current = false;
         setIsLoadingCatalog(false);
         setIsRefreshing(false);
       }
     },
-    [settings]
+    [settings, syncRemoteConfigAndImages]
   );
 
   const scheduleDebouncedRefresh = useCallback(() => {
@@ -314,17 +402,10 @@ export default function App() {
     }, SSE_DEBOUNCE_MS);
   }, [refreshCatalog]);
 
-  // Initial info & catalog fetch on mount or settings change
+  // Initial info, remote images & catalog fetch on mount or settings change
   useEffect(() => {
-    let active = true;
-    void fetchCoopInfo(settings).then((info) => {
-      if (active && info) setCoopInfo(info);
-    });
     void refreshCatalog();
-    return () => {
-      active = false;
-    };
-  }, [settings, refreshCatalog]);
+  }, [refreshCatalog]);
 
   // SSE realtime stream with exponential backoff (3s -> 6s -> 12s -> max 30s)
   useEffect(() => {
@@ -400,7 +481,7 @@ export default function App() {
     };
   }, [settings.bridgeBaseUrl, scheduleDebouncedRefresh]);
 
-  // Fallback polling every 30s ONLY when SSE is disconnected & tab is visible
+  // Fallback catalog polling every 30s ONLY when SSE is disconnected & tab is visible
   useEffect(() => {
     const interval = window.setInterval(() => {
       if (!sseConnectedRef.current && document.visibilityState === 'visible') {
@@ -410,6 +491,17 @@ export default function App() {
 
     return () => window.clearInterval(interval);
   }, [refreshCatalog]);
+
+  // Live background sync (15s) for Admin settings, coordinates, rules & product images even when SSE is live
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncRemoteConfigAndImages();
+      }
+    }, LIVE_CONFIG_POLL_MS);
+
+    return () => window.clearInterval(interval);
+  }, [syncRemoteConfigAndImages]);
 
   // Refresh once when returning to tab or regaining connectivity
   useEffect(() => {
@@ -577,7 +669,16 @@ export default function App() {
       const ok = writeProductImageOverrides(next);
       if (!ok) return false;
       setImageOverrides(next);
-      void saveImageOverridesToCentralDb(effectiveSettings, next);
+      pendingLocalImagesRef.current = true;
+      void saveImageOverridesToCentralDb(effectiveSettings, next).then((res) => {
+        pendingLocalImagesRef.current = !res.ok;
+        setAdminSyncBanner({
+          kind: res.ok ? 'success' : 'warning',
+          text: res.ok
+            ? res.message
+            : 'Gambar tersimpan di perangkat ini. Pastikan kdkmpMartDoPost_ sudah aktif di Code.gs agar sinkron ke semua HP.',
+        });
+      });
       return true;
     },
     [isAdmin, imageOverrides, effectiveSettings]
@@ -590,7 +691,16 @@ export default function App() {
         const next = {...prev};
         delete next[productId];
         writeProductImageOverrides(next);
-        void saveImageOverridesToCentralDb(effectiveSettings, next);
+        pendingLocalImagesRef.current = true;
+        void saveImageOverridesToCentralDb(effectiveSettings, next).then((res) => {
+          pendingLocalImagesRef.current = !res.ok;
+          setAdminSyncBanner({
+            kind: res.ok ? 'success' : 'warning',
+            text: res.ok
+              ? res.message
+              : 'Reset gambar tersimpan lokal. Pastikan Code.gs sudah diperbarui agar sinkron ke semua HP.',
+          });
+        });
         return next;
       });
     },
@@ -601,7 +711,16 @@ export default function App() {
     if (!isAdmin) return;
     setImageOverrides({});
     writeProductImageOverrides({});
-    void saveImageOverridesToCentralDb(effectiveSettings, {});
+    pendingLocalImagesRef.current = true;
+    void saveImageOverridesToCentralDb(effectiveSettings, {}).then((res) => {
+      pendingLocalImagesRef.current = !res.ok;
+      setAdminSyncBanner({
+        kind: res.ok ? 'success' : 'warning',
+        text: res.ok
+          ? res.message
+          : 'Reset semua gambar tersimpan lokal. Pastikan Code.gs sudah diperbarui agar sinkron ke semua HP.',
+      });
+    });
   }, [isAdmin, effectiveSettings]);
 
   // --- Storefront & Cart handlers ---
@@ -888,6 +1007,23 @@ export default function App() {
       if (!isAdmin) return;
       const saved = saveMartSettings(next);
       setSettings(saved);
+      pendingLocalSettingsRef.current = true;
+      setCoopInfo((prev) => ({
+        ...prev,
+        adminWaNumber: saved.adminWaNumber,
+        coopLat: saved.delivery.coopLat,
+        coopLng: saved.delivery.coopLng,
+        delivery: saved.delivery,
+        paymentInfo: saved.paymentInfo,
+        settingsUpdatedAt: new Date().toISOString(),
+      }));
+      void saveSettingsToCentralDb(saved).then((res) => {
+        pendingLocalSettingsRef.current = !res.ok;
+        setAdminSyncBanner({
+          kind: res.ok ? 'success' : 'warning',
+          text: res.message,
+        });
+      });
     },
     [isAdmin]
   );
@@ -896,6 +1032,23 @@ export default function App() {
     if (!isAdmin) return;
     const restored = resetMartSettings();
     setSettings(restored);
+    pendingLocalSettingsRef.current = true;
+    setCoopInfo((prev) => ({
+      ...prev,
+      adminWaNumber: restored.adminWaNumber,
+      coopLat: restored.delivery.coopLat,
+      coopLng: restored.delivery.coopLng,
+      delivery: restored.delivery,
+      paymentInfo: restored.paymentInfo,
+      settingsUpdatedAt: new Date().toISOString(),
+    }));
+    void saveSettingsToCentralDb(restored).then((res) => {
+      pendingLocalSettingsRef.current = !res.ok;
+      setAdminSyncBanner({
+        kind: res.ok ? 'success' : 'warning',
+        text: res.message,
+      });
+    });
     setSettingsOpen(false);
   }, [isAdmin]);
 
@@ -1225,6 +1378,34 @@ export default function App() {
           </section>
         )}
 
+        {isAdmin && adminSyncBanner && (
+          <div
+            role="status"
+            className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs sm:text-sm ${
+              adminSyncBanner.kind === 'success'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                : 'border-amber-200 bg-amber-50 text-amber-950'
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {adminSyncBanner.kind === 'success' ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              )}
+              <span>{adminSyncBanner.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAdminSyncBanner(null)}
+              aria-label="Tutup status sinkronisasi"
+              className="shrink-0 rounded p-0.5 hover:bg-black/5"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {/* Cart adjusted toast when drawer is closed */}
         {!cartOpen && stockAlerts.length > 0 && (
           <div
@@ -1479,7 +1660,7 @@ export default function App() {
       <MartSettingsModal
         open={settingsOpen && isAdmin}
         isAdmin={isAdmin}
-        settings={settings}
+        settings={effectiveSettings}
         themeColor={coopInfo.themeColor}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}

@@ -9,10 +9,7 @@ import {
 import {useScrollLock} from '../hooks/useScrollLock';
 import {getCurrentBrowserCoords} from '../lib/delivery';
 import {copyTextSafely} from '../lib/format';
-import {
-  GAS_SETTINGS_IMAGES_SNIPPET,
-  saveSettingsToCentralDb,
-} from '../lib/bridgeApi';
+import {GAS_SETTINGS_IMAGES_SNIPPET} from '../lib/bridgeApi';
 
 interface MartSettingsModalProps {
   open: boolean;
@@ -127,7 +124,6 @@ export function MartSettingsModal({
     };
 
     onSave(nextSettings);
-    void saveSettingsToCentralDb(nextSettings);
     onClose();
   };
 
@@ -153,7 +149,7 @@ export function MartSettingsModal({
             <div>
               <h2 className="text-base font-bold text-[#132232]">Pengaturan Ongkir & WA</h2>
               <p className="text-xs text-[#556171]">
-                Disimpan lokal di perangkat ini tanpa mengubah database utama
+                Disimpan lokal & disinkronkan live ke semua pengguna via server/Spreadsheet
               </p>
             </div>
           </div>
@@ -439,11 +435,11 @@ export function MartSettingsModal({
               <summary className="cursor-pointer font-semibold text-[#132232]">
                 Potongan Code.gs untuk Sinkronisasi Live (Opsional)
               </summary>
-              <p className="mt-1.5 text-[11px] text-[#556171]">
-                Tempel kode ini di Google Apps Script Spreadsheet pusat agar perubahan pengaturan & gambar produk tersimpan terpusat:
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[#556171]">
+                Tempel fungsi <code className="font-mono">kdkmpMartDoGet_</code> &amp; <code className="font-mono">kdkmpMartDoPost_</code> di <strong>luar</strong> <code className="font-mono">doGet</code>/<code className="font-mono">doPost</code>, lalu panggil 1 baris di bagian paling atas masing-masing fungsi. Tekan <strong>Simpan (Ctrl+S)</strong> sampai tidak ada error merah, kemudian <strong>Deploy → Kelola deployment → Edit → Versi baru → Deploy</strong>. Jangan tekan <em>Run</em> pada <code className="font-mono">doGet</code> sebelum file tersimpan.
               </p>
               <div className="relative mt-2">
-                <pre className="max-h-36 overflow-x-auto rounded-lg bg-[#132232] p-2.5 font-mono text-[10px] text-emerald-300">
+                <pre className="max-h-40 overflow-x-auto rounded-lg bg-[#132232] p-2.5 font-mono text-[10px] text-emerald-300">
                   {GAS_SETTINGS_IMAGES_SNIPPET}
                 </pre>
                 <button

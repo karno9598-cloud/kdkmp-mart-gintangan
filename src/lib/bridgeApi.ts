@@ -6,8 +6,10 @@ import {
   cleanWhatsappNumber,
   isSafeHttpUrl,
   sanitizeHexColor,
+  type DeliveryDefaults,
   type MartSettings,
 } from '../config/martConfig';
+import {isValidProductImageValue} from './accessStore';
 import type {DeliveryMode} from './delivery';
 import {formatDistanceKm, formatRp} from './format';
 
@@ -24,6 +26,9 @@ export interface CoopPublicInfo {
   adminWaNumber?: string;
   coopLat?: number | null;
   coopLng?: number | null;
+  delivery?: Partial<DeliveryDefaults>;
+  paymentInfo?: string[];
+  settingsUpdatedAt?: string;
 }
 
 export interface MartProduct {
@@ -225,6 +230,15 @@ export function readCachedCoopInfo(): CoopPublicInfo {
         typeof parsed.coopLng === 'number' && Number.isFinite(parsed.coopLng)
           ? parsed.coopLng
           : null,
+      delivery:
+        parsed.delivery && typeof parsed.delivery === 'object'
+          ? parsed.delivery
+          : undefined,
+      paymentInfo: Array.isArray(parsed.paymentInfo)
+        ? parsed.paymentInfo.map((l) => String(l || '').trim()).filter(Boolean)
+        : undefined,
+      settingsUpdatedAt:
+        typeof parsed.settingsUpdatedAt === 'string' ? parsed.settingsUpdatedAt : undefined,
     };
   } catch {
     return DEFAULT_BRANDING;
@@ -312,18 +326,220 @@ function parseInfoPayload(payload: unknown, fallback: CoopPublicInfo): CoopPubli
     adminWaNumber: adminWaNumber || undefined,
     coopLat,
     coopLng,
+    delivery: fallback.delivery,
+    paymentInfo: fallback.paymentInfo,
+    settingsUpdatedAt: fallback.settingsUpdatedAt,
   };
 }
 
+function applyRemoteSettingsObject(
+  target: CoopPublicInfo,
+  obj: Record<string, unknown>
+): boolean {
+  let hasAny = false;
+  const rawWa = obj.adminWaNumber ?? obj.admin_wa ?? obj.whatsapp ?? obj.waNumber ?? obj.adminWa;
+  if (typeof rawWa === 'string' && rawWa.trim()) {
+    const cleaned = cleanWhatsappNumber(rawWa);
+    if (cleaned) {
+      target.adminWaNumber = cleaned;
+      hasAny = true;
+    }
+  }
+
+  let deliveryObj: Record<string, unknown> | null = null;
+  if (obj.delivery && typeof obj.delivery === 'object' && !Array.isArray(obj.delivery)) {
+    deliveryObj = obj.delivery as Record<string, unknown>;
+  } else if (typeof obj.delivery_json === 'string' && obj.delivery_json.trim()) {
+    try {
+      const parsed = JSON.parse(obj.delivery_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        deliveryObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  const latVal = parseOptionalCoord(
+    obj.coopLat ?? obj.coop_lat ?? obj.lat ?? deliveryObj?.coopLat,
+    -90,
+    90
+  );
+  const lngVal = parseOptionalCoord(
+    obj.coopLng ?? obj.coop_lng ?? obj.lng ?? deliveryObj?.coopLng,
+    -180,
+    180
+  );
+  if (latVal !== null) {
+    target.coopLat = latVal;
+    hasAny = true;
+  } else if ('coopLat' in obj && obj.coopLat === null) {
+    target.coopLat = null;
+  }
+  if (lngVal !== null) {
+    target.coopLng = lngVal;
+    hasAny = true;
+  } else if ('coopLng' in obj && obj.coopLng === null) {
+    target.coopLng = null;
+  }
+
+  if (deliveryObj) {
+    const nextDelivery: Partial<DeliveryDefaults> = {...(target.delivery || {})};
+    if (latVal !== null) nextDelivery.coopLat = latVal;
+    if (lngVal !== null) nextDelivery.coopLng = lngVal;
+    const numField = (k: keyof DeliveryDefaults) => {
+      const v = Number(deliveryObj?.[k]);
+      return Number.isFinite(v) ? v : undefined;
+    };
+    const baseKm = numField('baseKm');
+    const baseFee = numField('baseFee');
+    const perKmFee = numField('perKmFee');
+    const roundTo = numField('roundTo');
+    const maxDistanceKm = numField('maxDistanceKm');
+    const freeDeliveryMinSubtotal = numField('freeDeliveryMinSubtotal');
+    if (baseKm !== undefined && baseKm >= 0) nextDelivery.baseKm = baseKm;
+    if (baseFee !== undefined && baseFee >= 0) nextDelivery.baseFee = baseFee;
+    if (perKmFee !== undefined && perKmFee >= 0) nextDelivery.perKmFee = perKmFee;
+    if (roundTo !== undefined && roundTo > 0) nextDelivery.roundTo = roundTo;
+    if (maxDistanceKm !== undefined && maxDistanceKm >= 1) nextDelivery.maxDistanceKm = maxDistanceKm;
+    if (freeDeliveryMinSubtotal !== undefined && freeDeliveryMinSubtotal >= 0) {
+      nextDelivery.freeDeliveryMinSubtotal = freeDeliveryMinSubtotal;
+    }
+    target.delivery = nextDelivery;
+    hasAny = true;
+  }
+
+  let payList: string[] | null = null;
+  if (Array.isArray(obj.paymentInfo)) {
+    payList = obj.paymentInfo.map((l) => String(l || '').trim()).filter(Boolean);
+  } else if (typeof obj.payment_json === 'string' && obj.payment_json.trim()) {
+    try {
+      const parsed = JSON.parse(obj.payment_json) as unknown;
+      if (Array.isArray(parsed)) {
+        payList = parsed.map((l) => String(l || '').trim()).filter(Boolean);
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  if (payList && payList.length > 0) {
+    target.paymentInfo = payList;
+    hasAny = true;
+  }
+
+  const updated = obj.updatedAt ?? obj.updated_at;
+  if (typeof updated === 'string' && updated.trim()) {
+    target.settingsUpdatedAt = updated.trim();
+  }
+
+  return hasAny;
+}
+
 export async function fetchCoopInfo(settings: MartSettings): Promise<CoopPublicInfo | null> {
+  const cached = readCachedCoopInfo();
+  let baseInfo: CoopPublicInfo | null = null;
+  let remoteSettingsLoaded = false;
+
+  // 1. Try Bridge Server info & settings
   if (isSafeHttpUrl(settings.bridgeBaseUrl)) {
     try {
       const payload = await fetchJsonWithTimeout(`${settings.bridgeBaseUrl}/api/public/info`);
-      const next = parseInfoPayload(payload, readCachedCoopInfo());
-      writeCachedCoopInfo(next);
-      return next;
+      baseInfo = parseInfoPayload(payload, cached);
     } catch {
-      // Fallback to GAS ping when available
+      // ignore
+    }
+
+    try {
+      const settingsPayload = await fetchJsonWithTimeout(
+        `${settings.bridgeBaseUrl}/api/public/settings?_t=${Date.now()}`
+      );
+      if (settingsPayload && typeof settingsPayload === 'object') {
+        const obj = settingsPayload as Record<string, unknown>;
+        if (obj.ok !== false) {
+          const target = baseInfo ?? {...cached};
+          if (applyRemoteSettingsObject(target, obj)) {
+            baseInfo = target;
+            remoteSettingsLoaded = true;
+          }
+        }
+      }
+    } catch {
+      // Bridge doesn't have /api/public/settings -> fall through to GAS getSettings!
+    }
+  }
+
+  // 2. Try Google Sheets Gatekeeper (ALWAYS try getSettings if Bridge didn't provide settings!)
+  if (isSafeHttpUrl(settings.gasFallbackUrl)) {
+    if (!baseInfo) {
+      try {
+        const url = new URL(settings.gasFallbackUrl);
+        url.search = '';
+        url.searchParams.set('action', 'ping');
+        url.searchParams.set('tenantId', settings.tenantId);
+        const payload = await fetchJsonWithTimeout(url.toString());
+        baseInfo = parseInfoPayload(payload, cached);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!remoteSettingsLoaded) {
+      try {
+        const url = new URL(settings.gasFallbackUrl);
+        url.search = '';
+        url.searchParams.set('action', 'getSettings');
+        url.searchParams.set('tenantId', settings.tenantId);
+        url.searchParams.set('_t', String(Date.now()));
+        const payload = await fetchJsonWithTimeout(url.toString());
+        if (payload && typeof payload === 'object') {
+          const obj = payload as Record<string, unknown>;
+          if (obj.ok === true) {
+            const target = baseInfo ?? {...cached};
+            applyRemoteSettingsObject(target, obj);
+            baseInfo = target;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (baseInfo) {
+    writeCachedCoopInfo(baseInfo);
+    return baseInfo;
+  }
+
+  return null;
+}
+
+function sanitizeImageOverridesMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string' && isValidProductImageValue(v)) {
+      clean[String(k)] = v;
+    }
+  }
+  return clean;
+}
+
+export async function fetchRemoteImageOverrides(
+  settings: MartSettings
+): Promise<Record<string, string> | null> {
+  if (isSafeHttpUrl(settings.bridgeBaseUrl)) {
+    try {
+      const payload = await fetchJsonWithTimeout(
+        `${settings.bridgeBaseUrl}/api/public/images?_t=${Date.now()}`
+      );
+      if (payload && typeof payload === 'object') {
+        const obj = payload as Record<string, unknown>;
+        if (obj.ok === true && obj.overrides && typeof obj.overrides === 'object') {
+          return sanitizeImageOverridesMap(obj.overrides);
+        }
+      }
+    } catch {
+      // Fall through to GAS getImages
     }
   }
 
@@ -331,14 +547,18 @@ export async function fetchCoopInfo(settings: MartSettings): Promise<CoopPublicI
     try {
       const url = new URL(settings.gasFallbackUrl);
       url.search = '';
-      url.searchParams.set('action', 'ping');
+      url.searchParams.set('action', 'getImages');
       url.searchParams.set('tenantId', settings.tenantId);
+      url.searchParams.set('_t', String(Date.now()));
       const payload = await fetchJsonWithTimeout(url.toString());
-      const next = parseInfoPayload(payload, readCachedCoopInfo());
-      writeCachedCoopInfo(next);
-      return next;
+      if (payload && typeof payload === 'object') {
+        const obj = payload as Record<string, unknown>;
+        if (obj.ok === true && obj.overrides && typeof obj.overrides === 'object') {
+          return sanitizeImageOverridesMap(obj.overrides);
+        }
+      }
     } catch {
-      return null;
+      // ignore
     }
   }
 
@@ -881,27 +1101,102 @@ export async function saveImageOverridesToCentralDb(
   return {ok: false, message: 'Gambar tersimpan lokal.'};
 }
 
-export const GAS_SETTINGS_IMAGES_SNIPPET = `// Tambahkan ke doPost(e) pada Code.gs v10.1 untuk sinkronisasi live Pengaturan & Gambar Produk
-if (body.action === 'updateSettings') {
+export const GAS_SETTINGS_IMAGES_SNIPPET = `// =========================================================================
+// 1) TEMPEL 1 BARIS INI DI PALING ATAS DALAM function doGet(e) {
+//    var martGetRes = kdkmpMartDoGet_(e); if (martGetRes) return martGetRes;
+//
+// 2) TEMPEL 1 BARIS INI DI PALING ATAS DALAM function doPost(e) {
+//    var martPostRes = kdkmpMartDoPost_(e); if (martPostRes) return martPostRes;
+//
+// 3) TEMPEL KEDUA FUNGSI DI BAWAH INI DI PALING BAWAH FILE Code.gs (LUAR doGet/doPost)
+// =========================================================================
+
+function kdkmpMartDoGet_(e) {
+  var p = (e && e.parameter) || {};
+  var action = String(p.action || '');
+  if (action !== 'getSettings' && action !== 'getImages') return null;
+
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sh = ss.getSheetByName('Config_Mart') || ss.insertSheet('Config_Mart');
-  sh.clear();
-  sh.appendRow(['key', 'value']);
-  sh.appendRow(['tenant_id', body.tenantId || '']);
-  sh.appendRow(['admin_wa', body.adminWaNumber || '']);
-  sh.appendRow(['coop_lat', body.delivery ? body.delivery.coopLat : '']);
-  sh.appendRow(['coop_lng', body.delivery ? body.delivery.coopLng : '']);
-  sh.appendRow(['updated_at', body.updatedAt || new Date().toISOString()]);
-  return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+
+  if (action === 'getSettings') {
+    var sh = ss.getSheetByName('Config_Mart');
+    var cfg = {};
+    if (sh) {
+      var rows = sh.getDataRange().getValues();
+      for (var i = 1; i < rows.length; i++) {
+        cfg[String(rows[i][0])] = rows[i][1];
+      }
+    }
+    var deliveryObj = null;
+    var paymentArr = null;
+    try { if (cfg.delivery_json) deliveryObj = JSON.parse(cfg.delivery_json); } catch (err) {}
+    try { if (cfg.payment_json) paymentArr = JSON.parse(cfg.payment_json); } catch (err) {}
+    return ContentService.createTextOutput(JSON.stringify({
+      ok: true,
+      tenantId: cfg.tenant_id || '',
+      adminWaNumber: cfg.admin_wa || '',
+      coopLat: cfg.coop_lat !== '' && cfg.coop_lat !== undefined ? Number(cfg.coop_lat) : null,
+      coopLng: cfg.coop_lng !== '' && cfg.coop_lng !== undefined ? Number(cfg.coop_lng) : null,
+      delivery: deliveryObj,
+      paymentInfo: paymentArr,
+      updatedAt: cfg.updated_at || ''
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  var imgSh = ss.getSheetByName('Product_Images');
+  var overrides = {};
+  if (imgSh) {
+    var imgRows = imgSh.getDataRange().getValues();
+    for (var j = 1; j < imgRows.length; j++) {
+      var pid = String(imgRows[j][0] || '').trim();
+      var url = String(imgRows[j][1] || '').trim();
+      if (pid && url) overrides[pid] = url;
+    }
+  }
+  return ContentService.createTextOutput(JSON.stringify({
+    ok: true,
+    overrides: overrides
+  })).setMimeType(ContentService.MimeType.JSON);
 }
-if (body.action === 'updateImages') {
+
+function kdkmpMartDoPost_(e) {
+  if (!e || !e.postData || !e.postData.contents) return null;
+  var body;
+  try {
+    body = JSON.parse(e.postData.contents);
+  } catch (err) {
+    return null;
+  }
+  if (!body || (body.action !== 'updateSettings' && body.action !== 'updateImages')) {
+    return null;
+  }
+
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sh = ss.getSheetByName('Product_Images') || ss.insertSheet('Product_Images');
-  sh.clear();
-  sh.appendRow(['product_id', 'photo_url', 'updated_at']);
+
+  if (body.action === 'updateSettings') {
+    var sh = ss.getSheetByName('Config_Mart') || ss.insertSheet('Config_Mart');
+    sh.clear();
+    sh.appendRow(['key', 'value']);
+    sh.appendRow(['tenant_id', body.tenantId || '']);
+    sh.appendRow(['admin_wa', body.adminWaNumber || '']);
+    var latVal = body.delivery && body.delivery.coopLat !== null && body.delivery.coopLat !== undefined ? body.delivery.coopLat : '';
+    var lngVal = body.delivery && body.delivery.coopLng !== null && body.delivery.coopLng !== undefined ? body.delivery.coopLng : '';
+    sh.appendRow(['coop_lat', latVal]);
+    sh.appendRow(['coop_lng', lngVal]);
+    sh.appendRow(['delivery_json', JSON.stringify(body.delivery || {})]);
+    sh.appendRow(['payment_json', JSON.stringify(body.paymentInfo || [])]);
+    sh.appendRow(['updated_at', body.updatedAt || new Date().toISOString()]);
+    return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  var imgSh = ss.getSheetByName('Product_Images') || ss.insertSheet('Product_Images');
+  imgSh.clear();
+  imgSh.appendRow(['product_id', 'photo_url', 'updated_at']);
   var map = body.overrides || {};
   for (var id in map) {
-    sh.appendRow([id, map[id], body.updatedAt || new Date().toISOString()]);
+    if (Object.prototype.hasOwnProperty.call(map, id)) {
+      imgSh.appendRow([id, map[id], body.updatedAt || new Date().toISOString()]);
+    }
   }
   return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
 }`;
