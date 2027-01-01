@@ -872,7 +872,7 @@ export default function App() {
         payload.deliveryMode === 'DELIVERY' ? Math.round(payload.deliveryFee) : 0;
 
       try {
-        const res = await submitOrderToBridge(settings, {
+        const res = await submitOrderToBridge(effectiveSettings, {
           ...payload,
           items: snapshotItems,
         });
@@ -970,7 +970,7 @@ export default function App() {
         customerLng: activeOrder.customerLng ?? null,
       };
 
-      const res = await submitOrderToBridge(settings, {
+      const res = await submitOrderToBridge(effectiveSettings, {
         ...payload,
         items: retryItems,
       });

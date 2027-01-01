@@ -484,6 +484,7 @@ export async function fetchCoopInfo(settings: MartSettings): Promise<CoopPublicI
     }
 
     if (!remoteSettingsLoaded) {
+      // 2a. Try custom action getSettings
       try {
         const url = new URL(settings.gasFallbackUrl);
         url.search = '';
@@ -495,12 +496,45 @@ export async function fetchCoopInfo(settings: MartSettings): Promise<CoopPublicI
           const obj = payload as Record<string, unknown>;
           if (obj.ok === true) {
             const target = baseInfo ?? {...cached};
-            applyRemoteSettingsObject(target, obj);
-            baseInfo = target;
+            if (applyRemoteSettingsObject(target, obj)) {
+              baseInfo = target;
+              remoteSettingsLoaded = true;
+            }
           }
         }
       } catch {
         // ignore
+      }
+
+      // 2b. Native v10.1 fallback: pull sheet Config_Mart (guaranteed supported)
+      if (!remoteSettingsLoaded) {
+        try {
+          const url = new URL(settings.gasFallbackUrl);
+          url.search = '';
+          url.searchParams.set('action', 'pull');
+          url.searchParams.set('sheet', 'Config_Mart');
+          url.searchParams.set('tenantId', settings.tenantId);
+          url.searchParams.set('_t', String(Date.now()));
+          const payload = await fetchJsonWithTimeout(url.toString());
+          if (payload && typeof payload === 'object') {
+            const obj = payload as Record<string, unknown>;
+            if (obj.ok === true && Array.isArray(obj.rows) && obj.rows.length > 0) {
+              const mappedCfg: Record<string, unknown> = {};
+              for (const r of obj.rows) {
+                if (r && typeof r === 'object' && 'key' in r) {
+                  mappedCfg[String((r as {key: unknown}).key)] = (r as {value: unknown}).value;
+                }
+              }
+              const target = baseInfo ?? {...cached};
+              if (applyRemoteSettingsObject(target, mappedCfg)) {
+                baseInfo = target;
+                remoteSettingsLoaded = true;
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -539,11 +573,12 @@ export async function fetchRemoteImageOverrides(
         }
       }
     } catch {
-      // Fall through to GAS getImages
+      // Fall through to GAS
     }
   }
 
   if (isSafeHttpUrl(settings.gasFallbackUrl)) {
+    // 1. Try action getImages
     try {
       const url = new URL(settings.gasFallbackUrl);
       url.search = '';
@@ -555,6 +590,38 @@ export async function fetchRemoteImageOverrides(
         const obj = payload as Record<string, unknown>;
         if (obj.ok === true && obj.overrides && typeof obj.overrides === 'object') {
           return sanitizeImageOverridesMap(obj.overrides);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // 2. Native v10.1 fallback: pull sheet Product_Images (guaranteed supported)
+    try {
+      const url = new URL(settings.gasFallbackUrl);
+      url.search = '';
+      url.searchParams.set('action', 'pull');
+      url.searchParams.set('sheet', 'Product_Images');
+      url.searchParams.set('tenantId', settings.tenantId);
+      url.searchParams.set('_t', String(Date.now()));
+      const payload = await fetchJsonWithTimeout(url.toString());
+      if (payload && typeof payload === 'object') {
+        const obj = payload as Record<string, unknown>;
+        if (obj.ok === true && Array.isArray(obj.rows) && obj.rows.length > 0) {
+          const clean: Record<string, string> = {};
+          for (const r of obj.rows) {
+            if (r && typeof r === 'object') {
+              const rowObj = r as Record<string, unknown>;
+              const pid = String(rowObj.product_id || rowObj.productId || rowObj.id || '').trim();
+              const photo = String(rowObj.photo_url || rowObj.photoUrl || rowObj.url || '').trim();
+              if (pid && photo && isValidProductImageValue(photo)) {
+                clean[pid] = photo;
+              }
+            }
+          }
+          if (Object.keys(clean).length > 0) {
+            return clean;
+          }
         }
       }
     } catch {
@@ -1001,6 +1068,7 @@ export async function saveSettingsToCentralDb(
     updatedAt: new Date().toISOString(),
   };
 
+  // 1. Try Bridge Server
   if (isSafeHttpUrl(settings.bridgeBaseUrl)) {
     try {
       const controller = new AbortController();
@@ -1020,7 +1088,52 @@ export async function saveSettingsToCentralDb(
     }
   }
 
+  // 2. Try Google Sheets Gatekeeper
   if (isSafeHttpUrl(settings.gasFallbackUrl)) {
+    // Strategy A: Native v10.1 upsertBatch to sheet Config_Mart (instant live support)
+    try {
+      const configRows = [
+        {key: 'tenant_id', value: settings.tenantId},
+        {key: 'admin_wa', value: settings.adminWaNumber},
+        {
+          key: 'coop_lat',
+          value: settings.delivery.coopLat !== null ? settings.delivery.coopLat : '',
+        },
+        {
+          key: 'coop_lng',
+          value: settings.delivery.coopLng !== null ? settings.delivery.coopLng : '',
+        },
+        {key: 'delivery_json', value: JSON.stringify(settings.delivery || {})},
+        {key: 'payment_json', value: JSON.stringify(settings.paymentInfo || [])},
+        {key: 'updated_at', value: new Date().toISOString()},
+      ];
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      const res = await fetch(settings.gasFallbackUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'text/plain;charset=utf-8', Accept: 'application/json'},
+        body: JSON.stringify({
+          action: 'upsertBatch',
+          tenantId: settings.tenantId,
+          sheet: 'Config_Mart',
+          keyField: 'key',
+          rows: configRows,
+        }),
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+      const text = (await res.text()).trim();
+      if (res.ok && text) {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed.ok === true) {
+          return {ok: true, message: 'Pengaturan tersinkron ke Spreadsheet pusat & live ke semua pengguna.'};
+        }
+      }
+    } catch {
+      // fallback to updateSettings
+    }
+
+    // Strategy B: Custom action updateSettings
     try {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -1045,8 +1158,7 @@ export async function saveSettingsToCentralDb(
 
   return {
     ok: false,
-    message:
-      'Pengaturan tersimpan lokal. Aktifkan /api/public/settings atau action updateSettings di Code.gs untuk sinkronisasi live.',
+    message: 'Pengaturan tersimpan lokal. Periksa koneksi internet ke Google Sheets.',
   };
 }
 
@@ -1078,6 +1190,42 @@ export async function saveImageOverridesToCentralDb(
   }
 
   if (isSafeHttpUrl(settings.gasFallbackUrl)) {
+    // Strategy A: Native v10.1 upsertBatch to sheet Product_Images (instant live support)
+    try {
+      const rows = Object.entries(overrides).map(([productId, photoUrl]) => ({
+        product_id: productId,
+        photo_url: photoUrl,
+        updated_at: new Date().toISOString(),
+      }));
+      if (rows.length > 0) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+        const res = await fetch(settings.gasFallbackUrl, {
+          method: 'POST',
+          headers: {'Content-Type': 'text/plain;charset=utf-8', Accept: 'application/json'},
+          body: JSON.stringify({
+            action: 'upsertBatch',
+            tenantId: settings.tenantId,
+            sheet: 'Product_Images',
+            keyField: 'product_id',
+            rows,
+          }),
+          signal: controller.signal,
+        });
+        window.clearTimeout(timer);
+        const text = (await res.text()).trim();
+        if (res.ok && text) {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (parsed.ok === true) {
+            return {ok: true, message: 'Gambar produk tersinkron ke Spreadsheet pusat & live ke semua pengguna.'};
+          }
+        }
+      }
+    } catch {
+      // fallback to updateImages
+    }
+
+    // Strategy B: Custom action updateImages
     try {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
