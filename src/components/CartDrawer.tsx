@@ -1,7 +1,8 @@
-import {useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   Crosshair,
+  Edit3,
   ExternalLink,
   Info,
   Loader2,
@@ -17,16 +18,21 @@ import {
 } from 'lucide-react';
 import type {MartSettings} from '../config/martConfig';
 import {useScrollLock} from '../hooks/useScrollLock';
+import type {UserProfile} from '../lib/accessStore';
 import type {BuyerDraft, CartEntry, PaymentChoice} from '../lib/bridgeApi';
 import {
+  VILLAGE_DUSUN_PRESETS,
   buildGoogleMapsPinUrl,
   calculateDeliveryFee,
   detectAddressFromGps,
   estimateRoadDistanceKm,
-  parseCoordinatesInput,
+  queryGpsPermissionState,
   type DeliveryMode,
+  type LatLng,
+  type VillageDusunPreset,
 } from '../lib/delivery';
 import {formatDistanceKm, formatRp} from '../lib/format';
+import {GpsLocationEditor, type ApplyLocationPayload} from './GpsLocationEditor';
 
 export interface CheckoutFormPayload {
   customerName: string;
@@ -45,6 +51,7 @@ interface CartDrawerProps {
   open: boolean;
   cart: CartEntry[];
   draft: BuyerDraft;
+  userProfile?: UserProfile | null;
   settings: MartSettings;
   themeColor: string;
   accentColor: string;
@@ -70,6 +77,7 @@ export function CartDrawer({
   open,
   cart,
   draft,
+  userProfile,
   settings,
   themeColor,
   accentColor,
@@ -86,13 +94,34 @@ export function CartDrawer({
 }: CartDrawerProps) {
   useScrollLock(open);
 
-  const [coordPaste, setCoordPaste] = useState('');
+  const [gpsEditorOpen, setGpsEditorOpen] = useState(false);
   const [lastRemoved, setLastRemoved] = useState<CartEntry | null>(null);
   const [gpsStatus, setGpsStatus] = useState<{
     kind: 'idle' | 'loading' | 'success' | 'error';
     message?: string;
+    accuracyM?: number;
   }>({kind: 'idle'});
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  const autoGpsAttemptedRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Close drawer on Escape key (Windows / Mac Desktop convenience)
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, onClose]);
 
   const itemsSubtotal = useMemo(
     () => cart.reduce((sum, entry) => sum + entry.product.price * entry.qty, 0),
@@ -121,75 +150,216 @@ export function CartDrawer({
   const hasCoopCoords =
     settings.delivery.coopLat !== null && settings.delivery.coopLng !== null;
 
-  const handleUseGps = async () => {
-    setGpsStatus({
-      kind: 'loading',
-      message: 'Mencari alamat rumah & jarak lewat GPS HP Anda...',
-    });
-    const res = await detectAddressFromGps();
-    if (!res.ok || !res.coords) {
+  const coopCoords = useMemo(
+    () =>
+      hasCoopCoords
+        ? {lat: settings.delivery.coopLat!, lng: settings.delivery.coopLng!}
+        : undefined,
+    [hasCoopCoords, settings.delivery.coopLat, settings.delivery.coopLng]
+  );
+
+  const handleUseGps = useCallback(
+    async (opts?: {auto?: boolean; forceFresh?: boolean}) => {
+      const isAuto = Boolean(opts?.auto);
+      const forceFresh = Boolean(opts?.forceFresh);
+
       setGpsStatus({
-        kind: 'error',
-        message: res.message || 'Gagal membaca lokasi GPS.',
+        kind: 'loading',
+        message: isAuto
+          ? 'Mendeteksi lokasi rumah otomatis lewat GPS...'
+          : 'Memperbarui lokasi GPS perangkat Anda...',
       });
+
+      const res = await detectAddressFromGps({forceFresh, coopCoords});
+      if (!mountedRef.current) return;
+
+      if (!res.ok || !res.coords) {
+        setGpsStatus({
+          kind: 'error',
+          message:
+            res.message ||
+            'Sinyal GPS belum terbaca. Silakan pilih dusun di tombol cepat di bawah.',
+        });
+        return;
+      }
+
+      const patch: Partial<BuyerDraft> = {
+        customerLat: res.coords.lat,
+        customerLng: res.coords.lng,
+        gpsLabel: res.address || '',
+      };
+
+      // On auto-detect, never overwrite custom landmark/address already typed by the villager
+      if (res.address && (!isAuto || !draft.customerAddress.trim())) {
+        patch.customerAddress = res.address;
+      }
+
+      let extraDistanceNote = '';
+      if (coopCoords) {
+        const estKm = estimateRoadDistanceKm(coopCoords, res.coords);
+        patch.distanceInput = String(estKm);
+        extraDistanceNote = ` Jarak otomatis: ${formatDistanceKm(estKm)}.`;
+      }
+
+      onDraftChange(patch);
+      setValidationError(null);
+      setGpsStatus({
+        kind: 'success',
+        accuracyM: res.accuracyM,
+        message: `${res.message}${extraDistanceNote}`,
+      });
+    },
+    [coopCoords, draft.customerAddress, onDraftChange]
+  );
+
+  const handleSelectDusunPreset = useCallback(
+    (preset: VillageDusunPreset) => {
+      const estKm = coopCoords
+        ? estimateRoadDistanceKm(coopCoords, {lat: preset.lat, lng: preset.lng})
+        : preset.distanceKm;
+
+      onDraftChange({
+        customerLat: preset.lat,
+        customerLng: preset.lng,
+        customerAddress: preset.address,
+        gpsLabel: preset.name,
+        distanceInput: String(estKm),
+      });
+      setValidationError(null);
+      setGpsStatus({
+        kind: 'success',
+        message: `Area ${preset.name} dipilih! Perkiraan jarak: ${formatDistanceKm(estKm)}. Silakan tambahkan RT/RW atau patokan rumah.`,
+      });
+    },
+    [coopCoords, onDraftChange]
+  );
+
+  // Auto-fill empty buyer fields from saved userProfile when drawer opens
+  useEffect(() => {
+    if (!open || !userProfile) return;
+    const patch: Partial<BuyerDraft> = {};
+    if (!draft.customerName.trim() && userProfile.name) {
+      patch.customerName = userProfile.name;
+    }
+    if (!draft.customerPhone.trim() && userProfile.phone) {
+      patch.customerPhone = userProfile.phone;
+    }
+    if (!draft.customerAddress.trim() && userProfile.address) {
+      patch.customerAddress = userProfile.address;
+    }
+    if (
+      draft.customerLat === null &&
+      draft.customerLng === null &&
+      typeof userProfile.lat === 'number' &&
+      typeof userProfile.lng === 'number'
+    ) {
+      const savedLat = userProfile.lat;
+      const savedLng = userProfile.lng;
+      patch.customerLat = savedLat;
+      patch.customerLng = savedLng;
+      if (coopCoords && !draft.distanceInput.trim()) {
+        patch.distanceInput = String(
+          estimateRoadDistanceKm(coopCoords, {
+            lat: savedLat,
+            lng: savedLng,
+          })
+        );
+      }
+    }
+    if (Object.keys(patch).length > 0) {
+      onDraftChange(patch);
+    }
+  }, [
+    open,
+    userProfile,
+    draft.customerName,
+    draft.customerPhone,
+    draft.customerAddress,
+    draft.customerLat,
+    draft.customerLng,
+    draft.distanceInput,
+    coopCoords,
+    onDraftChange,
+  ]);
+
+  // Auto-trigger GPS smoothly when drawer opens in DELIVERY mode (or switches to DELIVERY)
+  useEffect(() => {
+    if (!open) {
+      autoGpsAttemptedRef.current = false;
       return;
     }
+    if (draft.deliveryMode !== 'DELIVERY') return;
+    if (draft.customerLat !== null && draft.customerLng !== null) return;
+    if (autoGpsAttemptedRef.current) return;
 
-    const patch: Partial<BuyerDraft> = {
-      customerLat: res.coords.lat,
-      customerLng: res.coords.lng,
-      gpsLabel: res.address || '',
+    autoGpsAttemptedRef.current = true;
+    let cancelled = false;
+
+    void (async () => {
+      const perm = await queryGpsPermissionState();
+      if (cancelled || !mountedRef.current) return;
+      if (perm === 'denied') {
+        setGpsStatus({
+          kind: 'error',
+          message:
+            'Izin lokasi browser belum aktif. Anda tetap bisa memilih dusun dengan tombol cepat di bawah.',
+        });
+        return;
+      }
+      await handleUseGps({auto: true, forceFresh: false});
+    })();
+
+    return () => {
+      cancelled = true;
     };
+  }, [open, draft.deliveryMode, draft.customerLat, draft.customerLng, handleUseGps]);
 
-    if (res.address) {
-      patch.customerAddress = res.address;
-    }
+  const currentCoords: LatLng | null = useMemo(
+    () =>
+      draft.customerLat !== null && draft.customerLng !== null
+        ? {lat: draft.customerLat, lng: draft.customerLng}
+        : null,
+    [draft.customerLat, draft.customerLng]
+  );
 
-    let extraDistanceNote = '';
-    if (hasCoopCoords) {
-      const estKm = estimateRoadDistanceKm(
-        {lat: settings.delivery.coopLat!, lng: settings.delivery.coopLng!},
-        res.coords
-      );
-      patch.distanceInput = String(estKm);
-      extraDistanceNote = ` Jarak otomatis: ${formatDistanceKm(estKm)}.`;
-    }
+  const savedHomeCoords: LatLng | null = useMemo(
+    () =>
+      userProfile &&
+      typeof userProfile.lat === 'number' &&
+      typeof userProfile.lng === 'number'
+        ? {lat: userProfile.lat, lng: userProfile.lng}
+        : null,
+    [userProfile]
+  );
 
-    onDraftChange(patch);
-    setValidationError(null);
-    setGpsStatus({
-      kind: 'success',
-      message: `${res.message}${extraDistanceNote}`,
+  const handleApplyEditedGps = useCallback(
+    (payload: ApplyLocationPayload) => {
+      const patch: Partial<BuyerDraft> = {
+        customerLat: payload.coords.lat,
+        customerLng: payload.coords.lng,
+        gpsLabel: payload.label || payload.address || 'Titik Pilihan Manual',
+      };
+      if (payload.address) {
+        patch.customerAddress = payload.address;
+      }
+      if (typeof payload.distanceKm === 'number') {
+        patch.distanceInput = String(payload.distanceKm);
+      }
+      onDraftChange(patch);
+      setValidationError(null);
+      setGpsStatus({kind: 'success', message: payload.message});
+    },
+    [onDraftChange]
+  );
+
+  const handleClearGps = useCallback(() => {
+    onDraftChange({
+      customerLat: null,
+      customerLng: null,
+      gpsLabel: '',
     });
-  };
-
-  const handleApplyCoordPaste = () => {
-    const parsed = parseCoordinatesInput(coordPaste);
-    if (!parsed) {
-      setGpsStatus({
-        kind: 'error',
-        message: 'Format belum dikenali. Tempel tautan Google Maps atau angka koordinat seperti -8.1234, 114.5678.',
-      });
-      return;
-    }
-    const patch: Partial<BuyerDraft> = {
-      customerLat: parsed.lat,
-      customerLng: parsed.lng,
-    };
-    let msg = 'Titik lokasi dari peta sudah tersimpan.';
-    if (hasCoopCoords) {
-      const estKm = estimateRoadDistanceKm(
-        {lat: settings.delivery.coopLat!, lng: settings.delivery.coopLng!},
-        parsed
-      );
-      patch.distanceInput = String(estKm);
-      msg = `Titik lokasi tersimpan! Perkiraan jarak: ${formatDistanceKm(estKm)}.`;
-    }
-    onDraftChange(patch);
-    setCoordPaste('');
-    setValidationError(null);
-    setGpsStatus({kind: 'success', message: msg});
-  };
+    setGpsStatus({kind: 'idle'});
+  }, [onDraftChange]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -491,9 +661,9 @@ export function CartDrawer({
                         />
                         <button
                           type="button"
-                          onClick={() => void handleUseGps()}
+                          onClick={() => void handleUseGps({forceFresh: true})}
                           disabled={gpsStatus.kind === 'loading'}
-                          className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#1B5E20]/30 bg-emerald-50 px-3 py-2 text-xs font-bold text-[#1B5E20] transition hover:bg-emerald-100 disabled:opacity-60"
+                          className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#1B5E20]/30 bg-emerald-50 px-3 py-2 text-xs font-bold text-[#1B5E20] transition hover:bg-emerald-100 active:scale-[0.98] disabled:opacity-60"
                         >
                           {gpsStatus.kind === 'loading' ? (
                             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -501,34 +671,76 @@ export function CartDrawer({
                             <Crosshair className="h-4 w-4" aria-hidden="true" />
                           )}
                           {gpsStatus.kind === 'loading'
-                            ? 'Mencari GPS...'
-                            : 'Ambil Alamat & Jarak (GPS)'}
+                            ? 'Mendeteksi GPS...'
+                            : draft.customerLat !== null
+                              ? 'Perbarui Titik GPS'
+                              : 'Deteksi GPS Otomatis'}
                         </button>
                       </div>
                     </div>
 
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={coordPaste}
-                        onChange={(e) => setCoordPaste(e.target.value)}
-                        placeholder="Atau tempel link Google Maps"
-                        aria-label="Tempel link Google Maps atau koordinat"
-                        className="flex-1 rounded-xl border border-[#D7DCE5] bg-[#F8F9FB] px-3 py-2 text-xs text-[#132232] focus:border-[#1B5E20] focus:bg-white focus:outline-none"
-                      />
+                    {/* Quick-tap village dusun buttons for indoor / non-GPS villagers */}
+                    <div>
+                      <p className="mb-1.5 text-[11px] font-semibold text-[#556171]">
+                        Pilih cepat dusun Anda (bila sinyal GPS sedang lemah):
+                      </p>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {VILLAGE_DUSUN_PRESETS.map((preset) => {
+                          const isSelected =
+                            draft.gpsLabel === preset.name ||
+                            (draft.customerLat === preset.lat && draft.customerLng === preset.lng);
+                          return (
+                            <button
+                              key={preset.name}
+                              type="button"
+                              onClick={() => handleSelectDusunPreset(preset)}
+                              className={`flex min-h-[38px] items-center justify-between gap-1 rounded-xl border px-2.5 py-1.5 text-left text-[11px] font-semibold transition active:scale-[0.98] ${
+                                isSelected
+                                  ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
+                                  : 'border-[#D7DCE5] bg-white text-[#2D3B4D] hover:bg-slate-50'
+                              }`}
+                            >
+                              <span className="truncate">{preset.name}</span>
+                              <span className="shrink-0 text-[10px] font-normal text-[#647080]">
+                                ±{formatDistanceKm(preset.distanceKm)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={handleApplyCoordPaste}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-slate-800 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-700"
+                        onClick={() => setGpsEditorOpen((v) => !v)}
+                        className={`inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition active:scale-[0.98] ${
+                          gpsEditorOpen
+                            ? 'border-[#1B5E20] bg-[#1B5E20] text-white'
+                            : 'border-[#D7DCE5] bg-white text-[#132232] hover:bg-slate-50'
+                        }`}
                       >
-                        <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
-                        Pakai
+                        <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                        {gpsEditorOpen ? 'Tutup Editor GPS' : 'Tidak di Rumah? Edit GPS'}
                       </button>
                     </div>
 
+                    <GpsLocationEditor
+                      open={gpsEditorOpen}
+                      coords={currentCoords}
+                      coopCoords={coopCoords}
+                      homeCoords={savedHomeCoords}
+                      homeAddress={userProfile?.address}
+                      themeColor={themeColor}
+                      showDusunPresets={false}
+                      onClose={() => setGpsEditorOpen(false)}
+                      onApply={handleApplyEditedGps}
+                      onClear={handleClearGps}
+                    />
+
                     {gpsStatus.kind !== 'idle' && gpsStatus.message && (
-                      <p
-                        className={`rounded-xl px-3 py-2 text-xs ${
+                      <div
+                        className={`flex items-start justify-between gap-2 rounded-xl px-3 py-2 text-xs ${
                           gpsStatus.kind === 'error'
                             ? 'bg-red-50 text-red-800'
                             : gpsStatus.kind === 'success'
@@ -536,8 +748,20 @@ export function CartDrawer({
                               : 'bg-slate-100 text-[#405062]'
                         }`}
                       >
-                        {gpsStatus.message}
-                      </p>
+                        <span className="flex items-start gap-1.5 leading-relaxed">
+                          {gpsStatus.kind === 'loading' && (
+                            <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                          )}
+                          <span>{gpsStatus.message}</span>
+                        </span>
+                        {gpsStatus.kind === 'success' &&
+                          typeof gpsStatus.accuracyM === 'number' &&
+                          gpsStatus.accuracyM > 0 && (
+                            <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                              ±{gpsStatus.accuracyM} m
+                            </span>
+                          )}
+                      </div>
                     )}
 
                     {deliveryCalc.exceedsMaxRadius && (
@@ -673,7 +897,7 @@ export function CartDrawer({
                       {draft.deliveryMode === 'PICKUP' && (
                         <button
                           type="button"
-                          onClick={() => void handleUseGps()}
+                          onClick={() => void handleUseGps({forceFresh: true})}
                           disabled={gpsStatus.kind === 'loading'}
                           className="inline-flex items-center gap-1 rounded-lg border border-[#1B5E20]/30 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-[#1B5E20] hover:bg-emerald-100 disabled:opacity-60"
                         >
@@ -703,21 +927,35 @@ export function CartDrawer({
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#F8F9FB] px-3 py-1.5 text-[11px] text-[#405062]">
                         <span className="inline-flex items-center gap-1 font-medium text-emerald-800">
                           <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                          Titik rumah ikut dikirim ke admin
+                          <span>
+                            Titik GPS aktif ({draft.customerLat.toFixed(5)}, {draft.customerLng.toFixed(5)})
+                          </span>
                         </span>
-                        <a
-                          href={buildGoogleMapsPinUrl({
-                            lat: draft.customerLat,
-                            lng: draft.customerLng,
-                          })}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 font-semibold underline underline-offset-2"
-                          style={{color: themeColor}}
-                        >
-                          Cek Peta
-                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                        </a>
+                        <div className="flex items-center gap-2.5">
+                          {draft.deliveryMode === 'DELIVERY' && (
+                            <button
+                              type="button"
+                              onClick={() => setGpsEditorOpen(true)}
+                              className="inline-flex items-center gap-1 font-semibold text-[#132232] underline underline-offset-2 hover:text-[#1B5E20]"
+                            >
+                              <Edit3 className="h-3 w-3" aria-hidden="true" />
+                              Edit GPS
+                            </button>
+                          )}
+                          <a
+                            href={buildGoogleMapsPinUrl({
+                              lat: draft.customerLat,
+                              lng: draft.customerLng,
+                            })}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold underline underline-offset-2"
+                            style={{color: themeColor}}
+                          >
+                            Cek Peta
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                          </a>
+                        </div>
                       </div>
                     )}
                   </div>

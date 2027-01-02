@@ -57,6 +57,7 @@ export default defineConfig(() => {
           // Isolated cache prefix so this public storefront never collides with any internal PWA on the same origin
           cacheId: 'kdkmp-mart-public-pwa',
           cleanupOutdatedCaches: true,
+          navigateFallbackDenylist: [/^\/api\//],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,webp,woff,woff2}'],
           runtimeCaching: [
             {

@@ -74,7 +74,7 @@ export function MartSettingsModal({
   const handleCaptureGps = async () => {
     setGpsLoading(true);
     setFeedback(null);
-    const res = await getCurrentBrowserCoords();
+    const res = await getCurrentBrowserCoords({forceFresh: true});
     setGpsLoading(false);
     if (!res.ok || !res.coords) {
       setFeedback(res.message || 'Gagal membaca lokasi GPS.');

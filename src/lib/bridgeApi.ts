@@ -1038,7 +1038,18 @@ export function readOrderHistory(): OrderRecord[] {
     const raw = localStorage.getItem(STORAGE_KEYS.ordersHistory);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as OrderRecord[]).slice(0, MAX_ORDER_HISTORY) : [];
+    if (!Array.isArray(parsed)) return [];
+    const realOrders = (parsed as OrderRecord[])
+      .filter((item) => item && typeof item.orderId === 'string' && !item.orderId.startsWith('ORD-SIM-'))
+      .slice(0, MAX_ORDER_HISTORY);
+    if (realOrders.length !== parsed.length) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.ordersHistory, JSON.stringify(realOrders));
+      } catch {
+        // Ignore quota errors
+      }
+    }
+    return realOrders;
   } catch {
     return [];
   }

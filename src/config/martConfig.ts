@@ -36,9 +36,14 @@ export const ADMIN_WA_NUMBER = '';
 export const GAS_FALLBACK_URL =
   'https://script.google.com/macros/s/AKfycbybhbKWeol7lrsrqJ9khQ6hkyYz2cpJX8yd6vKFxP7EwzPDlwNGFKlR-zAdrdGgR2KuAg/exec';
 
+export const DEFAULT_COOP_COORDS = {
+  lat: -8.3135,
+  lng: 114.2351,
+};
+
 export const DELIVERY_DEFAULTS: DeliveryDefaults = {
-  coopLat: null,
-  coopLng: null,
+  coopLat: -8.3135,
+  coopLng: 114.2351,
   baseKm: 1,
   baseFee: 5000,
   perKmFee: 2000,

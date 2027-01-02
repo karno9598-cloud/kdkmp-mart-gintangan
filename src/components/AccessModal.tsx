@@ -1,7 +1,8 @@
-import {useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {
   CheckCircle2,
   Crosshair,
+  Edit3,
   ExternalLink,
   Image as ImageIcon,
   KeyRound,
@@ -16,6 +17,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {DEFAULT_COOP_COORDS} from '../config/martConfig';
 import {useScrollLock} from '../hooks/useScrollLock';
 import {
   isAdminPinConfigured,
@@ -24,7 +26,12 @@ import {
   type AccessRole,
   type UserProfile,
 } from '../lib/accessStore';
-import {buildGoogleMapsPinUrl, detectAddressFromGps} from '../lib/delivery';
+import {
+  buildGoogleMapsPinUrl,
+  detectAddressFromGps,
+  queryGpsPermissionState,
+} from '../lib/delivery';
+import {GpsLocationEditor, type ApplyLocationPayload} from './GpsLocationEditor';
 
 interface AccessModalProps {
   open: boolean;
@@ -82,6 +89,7 @@ export function AccessModal({
     kind: 'idle' | 'loading' | 'success' | 'error';
     message?: string;
   }>({kind: 'idle'});
+  const [gpsEditorOpen, setGpsEditorOpen] = useState(false);
   const [confirmClearUser, setConfirmClearUser] = useState(false);
   const [userFeedback, setUserFeedback] = useState<string | null>(null);
 
@@ -99,8 +107,21 @@ export function AccessModal({
   const [nowTick, setNowTick] = useState(Date.now());
   const [busy, setBusy] = useState(false);
 
+  const autoGpsRef = useRef(false);
+  const mountedRef = useRef(true);
+
   useEffect(() => {
-    if (!open) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      autoGpsRef.current = false;
+      return;
+    }
     setTab(initialTab || role);
     setUserName(userProfile?.name || '');
     setUserPhone(userProfile?.phone || '');
@@ -108,6 +129,7 @@ export function AccessModal({
     setUserLat(userProfile?.lat ?? null);
     setUserLng(userProfile?.lng ?? null);
     setGpsStatus({kind: 'idle'});
+    setGpsEditorOpen(false);
     setConfirmClearUser(false);
     setUserFeedback(null);
     setPinConfigured(isAdminPinConfigured());
@@ -123,27 +145,62 @@ export function AccessModal({
     return () => window.clearInterval(id);
   }, [lockUntil]);
 
+  const handleAutoDetectAddress = useCallback(
+    async (opts?: {auto?: boolean; forceFresh?: boolean}) => {
+      const isAuto = Boolean(opts?.auto);
+      setGpsStatus({
+        kind: 'loading',
+        message: isAuto
+          ? 'Mendeteksi lokasi rumah otomatis lewat GPS...'
+          : 'Mencari alamat rumah lewat GPS HP Anda...',
+      });
+      const res = await detectAddressFromGps({forceFresh: Boolean(opts?.forceFresh)});
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.coords) {
+        setGpsStatus({kind: 'error', message: res.message});
+        return;
+      }
+      setUserLat(res.coords.lat);
+      setUserLng(res.coords.lng);
+      if (res.address) {
+        setUserAddress((prev) => (isAuto && prev.trim() ? prev : res.address!));
+      }
+      setGpsStatus({kind: 'success', message: res.message});
+    },
+    []
+  );
+
+  // Auto-run GPS when user opens the User profile tab without saved coordinates
+  useEffect(() => {
+    if (!open || tab !== 'user') return;
+    if (userLat !== null && userLng !== null) return;
+    if (autoGpsRef.current) return;
+    autoGpsRef.current = true;
+
+    let cancelled = false;
+    void (async () => {
+      const perm = await queryGpsPermissionState();
+      if (cancelled || !mountedRef.current || perm === 'denied') return;
+      await handleAutoDetectAddress({auto: true, forceFresh: false});
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, userLat, userLng, handleAutoDetectAddress]);
+
+  const handleApplyEditedGps = useCallback((payload: ApplyLocationPayload) => {
+    setUserLat(payload.coords.lat);
+    setUserLng(payload.coords.lng);
+    if (payload.address) {
+      setUserAddress(payload.address);
+    }
+    setGpsStatus({kind: 'success', message: payload.message});
+  }, []);
+
   if (!open) return null;
 
   const remainingLockSec = Math.max(0, Math.ceil((lockUntil - nowTick) / 1000));
-
-  const handleAutoDetectAddress = async () => {
-    setGpsStatus({
-      kind: 'loading',
-      message: 'Mencari alamat rumah lewat GPS HP Anda...',
-    });
-    const res = await detectAddressFromGps();
-    if (!res.ok || !res.coords) {
-      setGpsStatus({kind: 'error', message: res.message});
-      return;
-    }
-    setUserLat(res.coords.lat);
-    setUserLng(res.coords.lng);
-    if (res.address) {
-      setUserAddress(res.address);
-    }
-    setGpsStatus({kind: 'success', message: res.message});
-  };
 
   const handleUserSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -400,22 +457,53 @@ export function AccessModal({
                   <label htmlFor="usr-addr" className="block text-xs font-semibold text-[#2D3B4D]">
                     Alamat Rumah & Patokan <span className="font-normal text-[#788496]">(opsional)</span>
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => void handleAutoDetectAddress()}
-                    disabled={gpsStatus.kind === 'loading'}
-                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#1B5E20]/30 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-[#1B5E20] transition hover:bg-emerald-100 disabled:opacity-60"
-                  >
-                    {gpsStatus.kind === 'loading' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    {gpsStatus.kind === 'loading'
-                      ? 'Mencari GPS...'
-                      : 'Ambil Alamat Otomatis (GPS)'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleAutoDetectAddress({forceFresh: true})}
+                      disabled={gpsStatus.kind === 'loading'}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#1B5E20]/30 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-[#1B5E20] transition hover:bg-emerald-100 disabled:opacity-60"
+                    >
+                      {gpsStatus.kind === 'loading' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {gpsStatus.kind === 'loading' ? 'Mencari GPS...' : 'GPS Otomatis'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGpsEditorOpen((v) => !v)}
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
+                        gpsEditorOpen
+                          ? 'border-[#1B5E20] bg-[#1B5E20] text-white'
+                          : 'border-[#D7DCE5] bg-white text-[#132232] hover:bg-slate-50'
+                      }`}
+                    >
+                      <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                      {gpsEditorOpen ? 'Tutup Editor' : 'Edit GPS'}
+                    </button>
+                  </div>
                 </div>
+
+                <GpsLocationEditor
+                  open={gpsEditorOpen}
+                  coords={
+                    userLat !== null && userLng !== null
+                      ? {lat: userLat, lng: userLng}
+                      : null
+                  }
+                  coopCoords={DEFAULT_COOP_COORDS}
+                  themeColor={themeColor}
+                  showDusunPresets={true}
+                  onClose={() => setGpsEditorOpen(false)}
+                  onApply={handleApplyEditedGps}
+                  onClear={() => {
+                    setUserLat(null);
+                    setUserLng(null);
+                    setGpsStatus({kind: 'idle'});
+                  }}
+                />
 
                 {gpsStatus.kind !== 'idle' && gpsStatus.message && (
                   <p
@@ -445,9 +533,19 @@ export function AccessModal({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#F8F9FB] px-3 py-2 text-xs text-[#405062]">
                     <span className="inline-flex items-center gap-1.5 font-medium text-emerald-800">
                       <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      Titik lokasi rumah tersimpan
+                      <span className="font-mono text-[11px]">
+                        {userLat.toFixed(5)}, {userLng.toFixed(5)}
+                      </span>
                     </span>
                     <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setGpsEditorOpen(true)}
+                        className="inline-flex items-center gap-1 font-semibold text-[#132232] underline underline-offset-2 hover:text-[#1B5E20]"
+                      >
+                        <Edit3 className="h-3 w-3" aria-hidden="true" />
+                        Edit
+                      </button>
                       <a
                         href={buildGoogleMapsPinUrl({lat: userLat, lng: userLng})}
                         target="_blank"
@@ -467,7 +565,7 @@ export function AccessModal({
                         }}
                         className="font-medium text-[#647080] hover:text-red-700"
                       >
-                        Hapus titik
+                        Hapus
                       </button>
                     </div>
                   </div>

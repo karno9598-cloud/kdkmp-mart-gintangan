@@ -10,6 +10,7 @@ import {
   Settings,
   ShieldCheck,
   ShoppingCart,
+  Sparkles,
   Store,
   UserCheck,
   Users,
@@ -25,10 +26,12 @@ import {OrderSummaryModal} from './components/OrderSummaryModal';
 import {ProductDetailModal} from './components/ProductDetailModal';
 import {ProductImageManagerModal} from './components/ProductImageManagerModal';
 import {OfflineIndicator, PWAInstallButton} from './components/PWAInstallButton';
+import {SmartShoppingAssistantModal} from './components/SmartShoppingAssistantModal';
 import {StoreLogo} from './components/StoreLogo';
 import {
   FALLBACK_POLL_MS,
   SSE_DEBOUNCE_MS,
+  STORAGE_KEYS,
   applyAutoConnectQueryParams,
   isSafeHttpUrl,
   resetMartSettings,
@@ -130,8 +133,8 @@ export default function App() {
 
     if (!preferRemote) {
       const mergedWa = settings.adminWaNumber || coopInfo.adminWaNumber || '';
-      const mergedLat = settings.delivery.coopLat ?? coopInfo.coopLat ?? null;
-      const mergedLng = settings.delivery.coopLng ?? coopInfo.coopLng ?? null;
+      const mergedLat = settings.delivery.coopLat ?? coopInfo.coopLat ?? -8.3135;
+      const mergedLng = settings.delivery.coopLng ?? coopInfo.coopLng ?? 114.2351;
       return {
         ...settings,
         adminWaNumber: mergedWa,
@@ -143,14 +146,9 @@ export default function App() {
       };
     }
 
-    const hasRemoteSnapshot = Boolean(coopInfo.settingsUpdatedAt);
     const mergedWa = coopInfo.adminWaNumber || settings.adminWaNumber || '';
-    const mergedLat = hasRemoteSnapshot
-      ? coopInfo.coopLat ?? null
-      : coopInfo.coopLat ?? settings.delivery.coopLat ?? null;
-    const mergedLng = hasRemoteSnapshot
-      ? coopInfo.coopLng ?? null
-      : coopInfo.coopLng ?? settings.delivery.coopLng ?? null;
+    const mergedLat = coopInfo.coopLat ?? settings.delivery.coopLat ?? -8.3135;
+    const mergedLng = coopInfo.coopLng ?? settings.delivery.coopLng ?? 114.2351;
 
     const mergedDelivery = {
       ...settings.delivery,
@@ -198,6 +196,7 @@ export default function App() {
 
   const [cartOpen, setCartOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [accessOpen, setAccessOpen] = useState(false);
   const [accessInitialTab, setAccessInitialTab] = useState<AccessRole | undefined>(undefined);
@@ -800,6 +799,39 @@ export default function App() {
     [products]
   );
 
+  const handleAddAssistantItems = useCallback(
+    (items: Array<{product: MartProduct; qty: number}>) => {
+      if (items.length === 0) return;
+      setCart((prev) => {
+        const next = [...prev];
+        for (const incoming of items) {
+          const idx = next.findIndex((e) => e.product.id === incoming.product.id);
+          if (idx >= 0) {
+            const combined = Math.min(next[idx].qty + incoming.qty, incoming.product.stock);
+            next[idx] = {product: incoming.product, qty: Math.max(1, combined)};
+          } else {
+            next.push({
+              product: incoming.product,
+              qty: Math.max(1, Math.min(incoming.qty, incoming.product.stock)),
+            });
+          }
+        }
+        return next;
+      });
+      setCartOpen(true);
+    },
+    []
+  );
+
+  const handleClearOrders = useCallback(() => {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.ordersHistory);
+    } catch {
+      // Ignore quota errors
+    }
+    setOrders([]);
+  }, []);
+
   const handleDraftChange = useCallback((patch: Partial<BuyerDraft>) => {
     setDraft((prev) => ({...prev, ...patch}));
   }, []);
@@ -1225,7 +1257,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => jumpToCatalog('Semua')}
-                  className="inline-flex h-11 items-center justify-center rounded-xl px-5 text-sm font-bold text-[#132232] transition hover:brightness-95 whitespace-nowrap"
+                  className="inline-flex h-11 items-center justify-center rounded-xl px-5 text-sm font-bold text-[#132232] transition hover:brightness-95 whitespace-nowrap active:scale-[0.98]"
                   style={{backgroundColor: coopInfo.accentColor}}
                 >
                   Belanja Sekarang
@@ -1234,13 +1266,22 @@ export default function App() {
                   type="button"
                   onClick={() => void refreshCatalog()}
                   disabled={isRefreshing}
-                  className="inline-flex h-11 items-center gap-2 rounded-xl border border-white/30 bg-white/10 px-4 text-sm font-semibold text-white backdrop-blur-xs transition hover:bg-white/20 disabled:opacity-60 whitespace-nowrap"
+                  className="inline-flex h-11 items-center gap-2 rounded-xl border border-white/30 bg-white/10 px-4 text-sm font-semibold text-white backdrop-blur-xs transition hover:bg-white/20 disabled:opacity-60 whitespace-nowrap active:scale-[0.98]"
                 >
                   <RefreshCw
                     className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`}
                     aria-hidden="true"
                   />
                   Segarkan Stok
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAssistantOpen(true)}
+                  className="inline-flex h-11 items-center gap-2 rounded-xl border border-amber-300/40 bg-amber-400/20 px-4 text-sm font-semibold text-amber-100 backdrop-blur-xs transition hover:bg-amber-400/30 whitespace-nowrap active:scale-[0.98]"
+                  title="Bantu susun daftar belanja dan resep masakan sesuai stok tersedia"
+                >
+                  <Sparkles className="h-4 w-4 text-amber-300" aria-hidden="true" />
+                  <span>Asisten Belanja AI</span>
                 </button>
               </div>
             </div>
@@ -1551,6 +1592,7 @@ export default function App() {
         open={cartOpen}
         cart={cart}
         draft={draft}
+        userProfile={userProfile}
         settings={effectiveSettings}
         themeColor={coopInfo.themeColor}
         accentColor={coopInfo.accentColor}
@@ -1608,6 +1650,18 @@ export default function App() {
           setActiveOrder(ord);
         }}
         onReorder={handleReorder}
+        onClearOrders={handleClearOrders}
+        onOpenAssistant={() => setAssistantOpen(true)}
+      />
+
+      <SmartShoppingAssistantModal
+        open={assistantOpen}
+        products={products}
+        coopName={coopInfo.coopName}
+        themeColor={coopInfo.themeColor}
+        accentColor={coopInfo.accentColor}
+        onClose={() => setAssistantOpen(false)}
+        onAddItemsToCart={handleAddAssistantItems}
       />
 
       <AccessModal
